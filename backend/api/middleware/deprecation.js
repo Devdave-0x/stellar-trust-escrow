@@ -54,6 +54,10 @@ export const deprecate = (config) => {
   }
 
   return (req, res, next) => {
+    // Idempotent: skip if already applied to this response (e.g. stacked middleware)
+    if (res.locals?.deprecationApplied) return next();
+    if (res.locals) res.locals.deprecationApplied = true;
+
     // Add Deprecation header (RFC 8594)
     res.setHeader('Deprecation', 'true');
 
@@ -206,6 +210,10 @@ export const addDeprecationToResponse = (config) => {
   const notice = createDeprecationNotice(config);
 
   return (req, res, next) => {
+    // Idempotent: avoid double-wrapping res.json when applied more than once
+    if (res.locals?.deprecationNoticeApplied) return next();
+    if (res.locals) res.locals.deprecationNoticeApplied = true;
+
     // Store original json method
     const originalJson = res.json.bind(res);
 
