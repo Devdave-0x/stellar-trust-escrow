@@ -20,6 +20,14 @@ function generateETag(body) {
  * Usage:
  *   router.get('/resource', conditionalGet(), controller.get);
  *
+ * Cache invalidation rules:
+ *   - The ETag is derived from the response body, so any change to escrow or
+ *     transaction state (e.g. a ledger confirmation) yields a new ETag and a 200.
+ *   - Only 2xx GET/HEAD responses are cached; errors and mutations are never
+ *     served as 304.
+ *   - Clients must not rely on Last-Modified alone for pending transactions;
+ *     If-None-Match takes precedence over If-Modified-Since.
+ *
  * The middleware intercepts res.json() to:
  *   1. Compute an ETag from the response body.
  *   2. Set Last-Modified from options.lastModifiedFn(req, body) or now.

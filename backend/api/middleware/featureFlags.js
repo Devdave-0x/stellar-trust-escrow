@@ -22,8 +22,15 @@ export async function attachFeatureFlags(req, _res, next) {
         });
       }),
     );
-  } catch {
+  } catch (err) {
     // Never block the request on a flag evaluation failure
+    console.warn(
+      JSON.stringify({
+        metric: 'feature_flags.attach.failure',
+        path: req.path,
+        error: err?.message,
+      }),
+    );
   }
   next();
 }
@@ -40,11 +47,21 @@ export function requireFeature(flagKey) {
       const tenantId = req.tenant?.id || req.user?.tenantId || null;
       const userId = req.user?.userId || req.user?.id;
       const enabled = await isFeatureEnabled(flagKey, { id: userId, tenantId });
+      console.info(
+        JSON.stringify({ metric: 'feature_flags.gate', flag: flagKey, enabled: Boolean(enabled) }),
+      );
       if (!enabled) {
-        return res.status(403).json({ error: 'This feature is not available for your account.' });
+        return res.status(403).json({
+          error: 'This feature is not available for your account.',
+          code: 'FEATURE_DISABLED',
+          flag: flagKey,
+        });
       }
       next();
-    } catch {
+    } catch (err) {
+      console.warn(
+        JSON.stringify({ metric: 'feature_flags.gate.failure', flag: flagKey, error: err?.message }),
+      );
       next();
     }
   };
