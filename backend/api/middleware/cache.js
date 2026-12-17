@@ -25,7 +25,7 @@
  * Default: `t:<tenant-slug>:http:<method>:<path>:<sha256-query-16chars>`
  * Public (tenantless) routes fall back to `t:_global:...`.
  * Override with the `keyFn` option — custom keyFn MUST include tenant context
- * to avoid cross-tenant collisions.
+ * to avoid cross-tenant collisions; keys not starting with `t:` bypass the cache.
  *
  * ## TTL configuration
  *
@@ -43,6 +43,9 @@
 
 import { createHash } from 'crypto';
 import cache from '../../lib/cache.js';
+import { createModuleLogger } from '../../config/logger.js';
+
+const log = createModuleLogger('middleware.cache');
 
 // ── TTL presets (overridable via env) ─────────────────────────────────────────
 
@@ -129,6 +132,12 @@ export function cacheResponse(options = {}) {
     if (skip && skip(req, res)) return next();
 
     const key = keyFn(req);
+    // A key without tenant scoping could serve one tenant's data to another.
+    if (typeof key !== 'string' || !key.startsWith('t:')) {
+      log.warn({ message: 'cache_key_rejected', reason: 'unscoped_key' });
+      res.setHeader('X-Cache', 'BYPASS');
+      return next();
+    }
 
     // ── Cache hit ─────────────────────────────────────────────────────────────
     const cached = await cache.get(key);
@@ -204,6 +213,7 @@ export function invalidateOn(options = {}) {
         doInvalidate(req).catch((err) =>
           console.error('[Cache] Post-response invalidation failed:', err.message),
         );
+        log.info({ message: 'cache_invalidated', method: req.method, status: res.statusCode });
       }
     });
     next();
