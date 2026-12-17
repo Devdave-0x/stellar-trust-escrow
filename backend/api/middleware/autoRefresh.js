@@ -8,6 +8,15 @@
 import jwt from 'jsonwebtoken';
 import refreshTokenService from '../../services/refreshTokenService.js';
 import cookieUtils from '../../lib/cookieUtils.js';
+import { createModuleLogger } from '../../config/logger.js';
+
+const log = createModuleLogger('middleware.autoRefresh');
+const MAX_REFRESH_TOKEN_LENGTH = 4096;
+
+/** Accepts only non-empty, bounded strings as refresh tokens. */
+function isValidRefreshToken(value) {
+  return typeof value === 'string' && value.length > 0 && value.length <= MAX_REFRESH_TOKEN_LENGTH;
+}
 
 const REFRESH_THRESHOLD_MS = 2 * 60 * 1000; // 2 minutes before expiry
 
@@ -54,11 +63,12 @@ function autoRefreshMiddleware(options = {}) {
         refreshToken = cookieUtils.getRefreshTokenFromCookie(req);
       }
 
-      if (!refreshToken && enableHeaderRefresh && req.body.refreshToken) {
+      if (!refreshToken && enableHeaderRefresh && req.body?.refreshToken) {
         refreshToken = req.body.refreshToken;
       }
 
-      if (!refreshToken) {
+      if (!isValidRefreshToken(refreshToken)) {
+        if (refreshToken) log.warn({ message: 'auto_refresh_rejected', reason: 'invalid_input' });
         return next();
       }
 
@@ -75,6 +85,13 @@ function autoRefreshMiddleware(options = {}) {
         req.get('User-Agent'),
       );
 
+      // Authorization assertion: the rotated token must belong to the same subject.
+      const rotated = jwt.decode(newTokens?.accessToken);
+      if (!rotated || (decoded.userId && rotated.userId !== decoded.userId)) {
+        log.warn({ message: 'auto_refresh_rejected', reason: 'subject_mismatch' });
+        return next();
+      }
+
       // Set new access token in response header
       res.setHeader('X-New-Access-Token', newTokens.accessToken);
 
@@ -86,10 +103,10 @@ function autoRefreshMiddleware(options = {}) {
       // Update the authorization header for downstream middleware
       req.headers.authorization = `Bearer ${newTokens.accessToken}`;
 
-      console.log(`[AutoRefresh] Token refreshed for user ${decoded.userId}`);
+      log.info({ message: 'auto_refresh_succeeded', userId: decoded.userId });
     } catch (error) {
-      // Auto-refresh failed, but continue with original token
-      console.warn('[AutoRefresh] Failed to refresh token:', error.message);
+      // Auto-refresh failed, but continue with original token (client may retry)
+      log.warn({ message: 'auto_refresh_failed', error: error.message });
     }
 
     next();
@@ -103,7 +120,7 @@ function refreshErrorHandler() {
   return (err, req, res, next) => {
     if (err.name === 'TokenExpiredError') {
       // Check if we have a refresh token available
-      const refreshToken = cookieUtils.getRefreshTokenFromCookie(req) || req.body.refreshToken;
+      const refreshToken = cookieUtils.getRefreshTokenFromCookie(req) || req.body?.refreshToken;
 
       if (refreshToken) {
         return res.status(401).json({
@@ -144,10 +161,14 @@ function needsRefresh(token, threshold = REFRESH_THRESHOLD_MS) {
 function createRefreshRoute() {
   return async (req, res) => {
     try {
-      const { refreshToken } = req.body;
+      const { refreshToken } = req.body ?? {};
 
       if (!refreshToken) {
         return res.status(400).json({ error: 'Refresh token is required' });
+      }
+      if (!isValidRefreshToken(refreshToken)) {
+        log.warn({ message: 'refresh_rejected', reason: 'invalid_input' });
+        return res.status(400).json({ error: 'Invalid refresh token format' });
       }
 
       const deviceInfo = {
@@ -167,13 +188,14 @@ function createRefreshRoute() {
         cookieUtils.setRefreshTokenCookie(res, tokens.refreshToken);
       }
 
+      log.info({ message: 'refresh_succeeded' });
       res.json({
         accessToken: tokens.accessToken,
         refreshToken: tokens.refreshToken,
         expiresAt: tokens.expiresAt,
       });
     } catch (error) {
-      console.error('[RefreshRoute] Error:', error.message);
+      log.error({ message: 'refresh_failed', error: error.message });
 
       if (error.message.includes('blacklisted')) {
         return res.status(403).json({ error: 'Token has been revoked' });
