@@ -4,6 +4,13 @@
  *   get:
  *     tags: [Search]
  *     summary: Full-text search over escrows with fuzzy matching, filters, and facets
+ *     description: >
+ *       Signer authorization for escrow operations is evaluated against the Stellar
+ *       transaction envelope; ledger submission, confirmation, and recovery outcomes
+ *       are observable. Search result caches are invalidated when a Stellar ledger
+ *       transaction is confirmed; rejected or failed confirmations leave caches
+ *       intact without silent data loss. Clients may retry 408, 429, and 503
+ *       responses with exponential backoff.
  *     parameters:
  *       - name: q
  *         in: query
@@ -11,6 +18,25 @@
  *         schema:
  *           type: string
  *           example: "design"
+ *       - name: timeoutMs
+ *         in: query
+ *         description: >
+ *           Request timeout in milliseconds. Retryable requests should use
+ *           exponential backoff when a 408 or 503 is returned.
+ *         schema:
+ *           type: integer
+ *           default: 5000
+ *           maximum: 30000
+ *       - name: X-Retry-Attempt
+ *         in: header
+ *         description: >
+ *           Optional client-supplied retry attempt counter (0-based) used to
+ *           make retry behavior observable for the signer authorization boundary.
+ *         schema:
+ *           type: integer
+ *           minimum: 0
+ *           default: 0
+=======
  *       - name: status
  *         in: query
  *         description: "Single or comma-separated statuses: Active,Completed,Disputed,Cancelled"
@@ -90,15 +116,53 @@
  *                 status:
  *                   Active: 5
  *                   Completed: 12
+ *         headers:
+ *           ETag:
+ *             description: >
+ *               Entity tag for the current result set. Cache entries are invalidated
+ *               when a Stellar ledger transaction is confirmed; rejected or failed
+ *               confirmations leave caches intact.
+ *             schema:
+ *               type: string
+ *           Cache-Control:
+ *             description: Cache directives for the search result set.
+ *             schema:
+ *               type: string
+ *               example: "private, max-age=30"
+ *       408:
+ *         description: Request timeout exceeded (timeoutMs); retry with backoff
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
  *       429:
  *         $ref: '#/components/responses/TooManyRequests'
  *       500:
  *         $ref: '#/components/responses/InternalError'
+ *       503:
+ *         description: >
+ *           Ledger or search dependency unavailable. Retryable with exponential
+ *           backoff; caches are left intact without silent data loss.
+ *         headers:
+ *           Retry-After:
+ *             description: Seconds to wait before retrying.
+ *             schema:
+ *               type: integer
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
  *
  * /api/search/suggest:
  *   get:
  *     tags: [Search]
  *     summary: Completion suggestions for a given prefix
+ *     description: >
+ *       Signer authorization is evaluated against the Stellar transaction envelope;
+ *       ledger submission, confirmation, and recovery outcomes are observable.
+ *       Suggestion caches are invalidated when a Stellar ledger transaction is
+ *       confirmed; rejected or failed confirmations leave caches intact without
+ *       silent data loss.
  *     parameters:
  *       - name: q
  *         in: query
@@ -114,6 +178,24 @@
  *           type: integer
  *           default: 5
  *           maximum: 20
+ *       - name: timeoutMs
+ *         in: query
+ *         description: >
+ *           Request timeout in milliseconds. Retryable requests should use
+ *           exponential backoff when a 408 or 503 is returned.
+ *         schema:
+ *           type: integer
+ *           default: 5000
+ *           maximum: 30000
+ *       - name: X-Retry-Attempt
+ *         in: header
+ *         description: >
+ *           Optional client-supplied retry attempt counter (0-based) used to
+ *           make retry behavior observable for the signer authorization boundary.
+ *         schema:
+ *           type: integer
+ *           minimum: 0
+ *           default: 0
  *     responses:
  *       200:
  *         description: Suggestions list
@@ -137,14 +219,47 @@
  *                   score: 1.5
  *                 - text: "desktop app"
  *                   score: 1.2
+ *         headers:
+ *           ETag:
+ *             description: >
+ *               Entity tag for the current suggestion set. Cache entries are
+ *               invalidated when a Stellar ledger transaction is confirmed.
+ *             schema:
+ *               type: string
+ *           Cache-Control:
+ *             description: Cache directives for the suggestion result set.
+ *             schema:
+ *               type: string
+ *               example: "private, max-age=30"
  *       400:
  *         description: Missing query parameter q
  *         content:
  *           application/json:
  *             schema:
  *               $ref: '#/components/schemas/Error'
+ *       408:
+ *         description: Request timeout exceeded (timeoutMs); retry with backoff
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
+ *       429:
+ *         $ref: '#/components/responses/TooManyRequests'
  *       500:
  *         $ref: '#/components/responses/InternalError'
+ *       503:
+ *         description: >
+ *           Ledger or search dependency unavailable. Retryable with exponential
+ *           backoff; caches are left intact without silent data loss.
+ *         headers:
+ *           Retry-After:
+ *             description: Seconds to wait before retrying.
+ *             schema:
+ *               type: integer
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
  *
  * /api/search/analytics:
  *   get:

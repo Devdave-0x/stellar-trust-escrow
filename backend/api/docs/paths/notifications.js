@@ -63,6 +63,109 @@
  *       500:
  *         $ref: '#/components/responses/InternalError'
  *
+ * /api/notifications/refund-recovery:
+ *   post:
+ *     tags: [Notifications]
+ *     summary: Request a refund recovery for an escrow
+ *     description: |
+ *       Initiates a refund recovery path for an escrow settlement flow.
+ *
+ *       - Signer checks are evaluated against the Stellar transaction envelope
+ *         before any ledger submission is attempted.
+ *       - Ledger submission, confirmation, and recovery states are observable
+ *         (e.g. via the recovery status and queue endpoints); failed submissions
+ *         are retained and never silently dropped.
+ *       - Requests are idempotent when an `Idempotency-Key` header is supplied:
+ *         replaying the same key with the same payload returns the original
+ *         result (200), while reusing the key with a different payload is
+ *         rejected (409).
+ *     parameters:
+ *       - name: Idempotency-Key
+ *         in: header
+ *         required: false
+ *         description: |
+ *           Optional client-generated idempotency key (UUID-like, max 128 chars).
+ *           Replaying the same key with the same payload returns the original
+ *           response; reusing the key with a different payload returns 409.
+ *         schema:
+ *           type: string
+ *           maxLength: 128
+ *           pattern: '^[A-Za-z0-9_-]{1,128}$'
+ *         example: "3f1c2b7a-9d4e-4c8a-b2f6-1a2b3c4d5e6f"
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [escrowId, amount]
+ *             properties:
+ *               escrowId:
+ *                 type: string
+ *                 example: "42"
+ *               amount:
+ *                 type: string
+ *                 description: Refund amount in stroops or asset units as a decimal string
+ *                 example: "1000000"
+ *               reason:
+ *                 type: string
+ *                 example: "Escrow cancelled before milestone delivery"
+ *     responses:
+ *       201:
+ *         description: Refund recovery request created
+ *         content:
+ *           application/json:
+ *             schema:
+ *               type: object
+ *               properties:
+ *                 recoveryId:
+ *                   type: string
+ *                 escrowId:
+ *                   type: string
+ *                 status:
+ *                   type: string
+ *                   enum: [pending, submitted, confirmed, failed]
+ *                 createdAt:
+ *                   type: string
+ *                   format: date-time
+ *       200:
+ *         description: Replayed idempotent request (same key, same payload)
+ *         content:
+ *           application/json:
+ *             schema:
+ *               type: object
+ *               properties:
+ *                 recoveryId:
+ *                   type: string
+ *                 escrowId:
+ *                   type: string
+ *                 status:
+ *                   type: string
+ *                   enum: [pending, submitted, confirmed, failed]
+ *                 createdAt:
+ *                   type: string
+ *                   format: date-time
+ *       409:
+ *         description: Idempotency key reused with a different payload
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
+ *       422:
+ *         description: Invalid input (e.g. missing or invalid escrowId or amount)
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
+ *       503:
+ *         description: Stellar ledger or notification dependency unavailable
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
+ *       500:
+ *         $ref: '#/components/responses/InternalError'
+ *
  * /api/notifications/unsubscribe:
  *   get:
  *     tags: [Notifications]
