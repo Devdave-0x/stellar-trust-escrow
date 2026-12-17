@@ -9,7 +9,18 @@ import jwt from 'jsonwebtoken';
 import sessionService from '../../services/sessionService.js';
 import keyRotationService from '../../services/keyRotationService.js';
 
+const MAX_PAGE_SIZE = 100;
+
+function boundedPositiveInteger(value, fallback) {
+  const parsed = Number.parseInt(value, 10);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : fallback;
+}
+
 export default async function authMiddleware(req, res, next) {
+  req.pagination = {
+    page: boundedPositiveInteger(req.query?.page, 1),
+    limit: Math.min(boundedPositiveInteger(req.query?.limit, 25), MAX_PAGE_SIZE),
+  };
   if (req.isAdmin) {
     req.user = req.user ?? { address: req.adminId ?? 'admin' };
     return next();
@@ -62,7 +73,11 @@ export default async function authMiddleware(req, res, next) {
       await sessionService.touchSession(payload.jti).catch(() => {});
     }
     
-    req.user = { address: payload.address, jti: payload.jti };
+    req.user = {
+      address: payload.address,
+      jti: payload.jti,
+      tenantId: payload.tenantId || payload.tenant_id || null,
+    };
     next();
   } catch (err) {
     if (err.name === 'TokenExpiredError') return res.status(401).json({ error: 'Token expired' });

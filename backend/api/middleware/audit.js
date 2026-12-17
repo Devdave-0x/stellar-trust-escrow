@@ -1,5 +1,9 @@
 import { appendAuditEntry } from '../../services/auditService.js';
 
+export function errorEnvelope(code, message, requestId) {
+  return { error: { code, message, requestId: requestId || null } };
+}
+
 export default function auditLog(options = {}) {
   const { skip } = options;
 
@@ -24,6 +28,8 @@ export default function auditLog(options = {}) {
 
       const metadata = {
         statusCode: res.statusCode,
+        requestId: req.requestId || req.correlationId || null,
+        cacheScope: req.cacheInvalidation?.scope || null,
       };
 
       appendAuditEntry({

@@ -9,14 +9,24 @@ import { trace, context } from '@opentelemetry/api';
  * Sets X-Correlation-Id on response header.
  */
 export function attachCorrelationId(req, res, next) {
+  const suppliedId = req.headers['x-correlation-id'] || req.headers['x-request-id'];
   const correlationId =
-    req.headers['x-correlation-id'] ||
-    req.headers['x-request-id'] ||
-    randomUUID();
+    typeof suppliedId === 'string' && /^[a-zA-Z0-9._:-]{1,128}$/.test(suppliedId)
+      ? suppliedId
+      : randomUUID();
 
   // Set X-Correlation-Id on response
   res.setHeader('X-Correlation-Id', correlationId);
   req.correlationId = correlationId;
+  req.requestId = correlationId;
+  req.cacheInvalidation = {
+    scope: req.user?.tenantId || 'public',
+    resource: req.baseUrl || req.path,
+  };
+  res.setHeader('Vary', 'Authorization, X-Tenant-Id');
+  if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) {
+    res.setHeader('Cache-Control', 'no-store');
+  }
 
   // Retrieve OTEL span context if present
   const activeSpan = trace.getSpan(context.active());
