@@ -33,7 +33,9 @@
  *             schema:
  *               $ref: '#/components/schemas/Tokens'
  *       400:
- *         description: Validation error or user already exists
+ *         description: >-
+ *           Validation error or user already exists. Invalid input is rejected
+ *           with the standard error envelope; no partial user record is persisted.
  *         content:
  *           application/json:
  *             schema:
@@ -44,9 +46,22 @@
  *               missingFields:
  *                 value: { error: "Email and password are required" }
  *       429:
- *         $ref: '#/components/responses/TooManyRequests'
+ *         description: >-
+ *           Rate limit exceeded. Retry after the interval indicated by the
+ *           Retry-After header; retries are observable via the rate limiter.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
  *       500:
- *         $ref: '#/components/responses/InternalError'
+ *         description: >-
+ *           Internal or dependency failure (e.g. database unavailable). The
+ *           failure is surfaced with the standard error envelope and no data is
+ *           silently dropped; clients may safely retry the request.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
  *
  * /api/auth/login:
  *   post:
@@ -76,7 +91,7 @@
  *             schema:
  *               $ref: '#/components/schemas/Tokens'
  *       400:
- *         description: Missing credentials
+ *         description: Missing credentials — rejected with the standard error envelope
  *         content:
  *           application/json:
  *             schema:
@@ -90,9 +105,22 @@
  *             example:
  *               error: "Invalid credentials"
  *       429:
- *         $ref: '#/components/responses/TooManyRequests'
+ *         description: >-
+ *           Rate limit exceeded. Retry after the interval indicated by the
+ *           Retry-After header; retries are observable via the rate limiter.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
  *       500:
- *         $ref: '#/components/responses/InternalError'
+ *         description: >-
+ *           Internal or dependency failure (e.g. database unavailable). The
+ *           failure is surfaced with the standard error envelope and no data is
+ *           silently dropped; clients may safely retry the request.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
  *
  * /api/auth/refresh:
  *   post:
@@ -126,7 +154,14 @@
  *             schema:
  *               $ref: '#/components/schemas/Error'
  *       500:
- *         $ref: '#/components/responses/InternalError'
+ *         description: >-
+ *           Internal or dependency failure (e.g. token store unavailable). The
+ *           failure is surfaced with the standard error envelope and no data is
+ *           silently dropped; clients may safely retry the request.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
  *
  * /api/auth/logout:
  *   post:
@@ -156,11 +191,18 @@
  *                   type: string
  *                   example: "Logged out successfully"
  *       400:
- *         description: Refresh token required
+ *         description: Refresh token required — rejected with the standard error envelope
  *         content:
  *           application/json:
  *             schema:
  *               $ref: '#/components/schemas/Error'
  *       500:
- *         $ref: '#/components/responses/InternalError'
+ *         description: >-
+ *           Internal or dependency failure (e.g. token store unavailable). The
+ *           failure is surfaced with the standard error envelope and no data is
+ *           silently dropped; clients may safely retry the request.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
  */
