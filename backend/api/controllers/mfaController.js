@@ -10,6 +10,39 @@
 import mfaService from '../../services/mfaService.js';
 import { generateMfaToken } from '../middleware/mfaAuth.js';
 import QRCode from 'qrcode';
+import { parsePagination, buildPaginatedResponse } from '../../lib/pagination.js';
+import { isValidStellarAddress } from '../../lib/stellar.js';
+
+/**
+ * Structured observability logger for ledger-facing MFA operations.
+ * Emits success, rejection, and retry outcomes without altering responses.
+ */
+const logLedgerOutcome = (operation, outcome, details = {}) => {
+  const entry = {
+    component: 'mfaController',
+    operation,
+    outcome,
+    timestamp: new Date().toISOString(),
+    ...details,
+  };
+  if (outcome === 'rejection' || outcome === 'retry') {
+    console.warn('[MFA Ledger]', JSON.stringify(entry));
+  } else {
+    console.info('[MFA Ledger]', JSON.stringify(entry));
+  }
+};
+
+/**
+ * Validate a Stellar address supplied by the caller. Returns true when valid.
+ * Keeps signer checks aligned with the Stellar transaction envelope.
+ */
+const validateSignerAddress = (address) => {
+  if (address === undefined || address === null) return true;
+  if (typeof address !== 'string' || !isValidStellarAddress(address)) {
+    return false;
+  }
+  return true;
+};
 
 /**
  * GET /api/mfa/status
@@ -20,23 +53,63 @@ export const getMfaStatus = async (req, res) => {
     const userId = req.user.userId || req.user.id;
     const tenantId = req.tenant?.id || req.user.tenantId;
 
+    const { page, limit, offset } = parsePagination(req.query);
+
     const methods = await mfaService.listMfaMethods(userId, tenantId);
     const mfaRequired = await mfaService.requiresMfa(userId, tenantId);
 
+    if (!Array.isArray(methods)) {
+      logLedgerOutcome('getMfaStatus', 'rejection', {
+        reason: 'dependency_returned_non_array',
+        userId,
+        tenantId,
+      });
+      return res.status(500).json({ error: 'Failed to retrieve MFA status' });
+    }
+
+    const total = methods.length;
+    const paged = methods.slice(offset, offset + limit);
+
+    logLedgerOutcome('getMfaStatus', 'success', {
+      userId,
+      tenantId,
+      page,
+      limit,
+      total,
+    });
+
     res.json({
-      mfaEnabled: methods.length > 0,
+      mfaEnabled: total > 0,
       mfaRequired,
-      methods: methods.map((m) => ({
-        id: m.id,
-        type: m.type,
-        name: m.name,
-        isPrimary: m.isPrimary,
-        lastUsedAt: m.lastUsedAt,
-        createdAt: m.createdAt,
-      })),
+      ...buildPaginatedResponse(
+        paged.map((m) => ({
+          id: m.id,
+          type: m.type,
+          name: m.name,
+          isPrimary: m.isPrimary,
+          lastUsedAt: m.lastUsedAt,
+          createdAt: m.createdAt,
+        })),
+        total,
+        page,
+        limit,
+      ),
     });
   } catch (error) {
     console.error('[MFA Status] Error:', error);
+
+    if (error && error.code === 'INVALID_PAGINATION') {
+      logLedgerOutcome('getMfaStatus', 'rejection', {
+        reason: 'invalid_pagination',
+        message: error.message,
+      });
+      return res.status(400).json({ error: error.message });
+    }
+
+    logLedgerOutcome('getMfaStatus', 'retry', {
+      reason: 'dependency_failure',
+      message: error?.message,
+    });
     res.status(500).json({ error: 'Failed to retrieve MFA status' });
   }
 };
@@ -139,10 +212,19 @@ export const verifyTOTP = async (req, res) => {
   try {
     const userId = req.user.userId || req.user.id;
     const tenantId = req.tenant?.id || req.user.tenantId;
-    const { code } = req.body;
+    const { code, signerAddress } = req.body;
 
     if (!code || typeof code !== 'string') {
       return res.status(400).json({ error: 'Verification code is required' });
+    }
+
+    if (!validateSignerAddress(signerAddress)) {
+      logLedgerOutcome('verifyTOTP', 'rejection', {
+        reason: 'invalid_signer_address',
+        userId,
+        tenantId,
+      });
+      return res.status(400).json({ error: 'Invalid Stellar signer address' });
     }
 
     const ipAddress = req.ip || req.connection.remoteAddress;
@@ -152,6 +234,12 @@ export const verifyTOTP = async (req, res) => {
 
     // Generate MFA token for subsequent requests
     const mfaToken = generateMfaToken(userId, tenantId, result.method);
+
+    logLedgerOutcome('verifyTOTP', 'success', {
+      userId,
+      tenantId,
+      method: result.method,
+    });
 
     res.json({
       verified: true,
@@ -170,6 +258,10 @@ export const verifyTOTP = async (req, res) => {
     console.error('[TOTP Verify] Error:', error);
 
     if (error.message.includes('locked')) {
+      logLedgerOutcome('verifyTOTP', 'rejection', {
+        reason: 'locked',
+        message: error.message,
+      });
       return res.status(429).json({
         error: error.message,
         locked: true,
@@ -177,13 +269,25 @@ export const verifyTOTP = async (req, res) => {
     }
 
     if (error.message.includes('not configured')) {
+      logLedgerOutcome('verifyTOTP', 'rejection', {
+        reason: 'not_configured',
+        message: error.message,
+      });
       return res.status(400).json({ error: error.message });
     }
 
     if (error.message.includes('Invalid') || error.message.includes('attempts remaining')) {
+      logLedgerOutcome('verifyTOTP', 'rejection', {
+        reason: 'invalid_code',
+        message: error.message,
+      });
       return res.status(400).json({ error: error.message });
     }
 
+    logLedgerOutcome('verifyTOTP', 'retry', {
+      reason: 'dependency_failure',
+      message: error?.message,
+    });
     res.status(500).json({ error: 'Failed to verify TOTP code' });
   }
 };
@@ -227,10 +331,19 @@ export const verifyWebAuthnRegistration = async (req, res) => {
   try {
     const userId = req.user.userId || req.user.id;
     const tenantId = req.tenant?.id || req.user.tenantId;
-    const { response } = req.body;
+    const { response, signerAddress } = req.body;
 
     if (!response) {
       return res.status(400).json({ error: 'Registration response is required' });
+    }
+
+    if (!validateSignerAddress(signerAddress)) {
+      logLedgerOutcome('verifyWebAuthnRegistration', 'rejection', {
+        reason: 'invalid_signer_address',
+        userId,
+        tenantId,
+      });
+      return res.status(400).json({ error: 'Invalid Stellar signer address' });
     }
 
     const ipAddress = req.ip || req.connection.remoteAddress;
@@ -244,6 +357,12 @@ export const verifyWebAuthnRegistration = async (req, res) => {
       userAgent,
     );
 
+    logLedgerOutcome('verifyWebAuthnRegistration', 'success', {
+      userId,
+      tenantId,
+      method: result.method,
+    });
+
     res.json({
       success: true,
       method: result.method,
@@ -253,9 +372,17 @@ export const verifyWebAuthnRegistration = async (req, res) => {
     console.error('[WebAuthn Registration Verify] Error:', error);
 
     if (error.message.includes('expired') || error.message.includes('not found')) {
+      logLedgerOutcome('verifyWebAuthnRegistration', 'rejection', {
+        reason: 'expired_or_not_found',
+        message: error.message,
+      });
       return res.status(400).json({ error: error.message });
     }
 
+    logLedgerOutcome('verifyWebAuthnRegistration', 'retry', {
+      reason: 'dependency_failure',
+      message: error?.message,
+    });
     res.status(500).json({ error: error.message || 'Failed to verify WebAuthn registration' });
   }
 };
@@ -293,10 +420,19 @@ export const verifyWebAuthnAuthentication = async (req, res) => {
   try {
     const userId = req.user.userId || req.user.id;
     const tenantId = req.tenant?.id || req.user.tenantId;
-    const { response } = req.body;
+    const { response, signerAddress } = req.body;
 
     if (!response) {
       return res.status(400).json({ error: 'Authentication response is required' });
+    }
+
+    if (!validateSignerAddress(signerAddress)) {
+      logLedgerOutcome('verifyWebAuthnAuthentication', 'rejection', {
+        reason: 'invalid_signer_address',
+        userId,
+        tenantId,
+      });
+      return res.status(400).json({ error: 'Invalid Stellar signer address' });
     }
 
     const ipAddress = req.ip || req.connection.remoteAddress;
@@ -313,6 +449,12 @@ export const verifyWebAuthnAuthentication = async (req, res) => {
     // Generate MFA token for subsequent requests
     const mfaToken = generateMfaToken(userId, tenantId, result.method);
 
+    logLedgerOutcome('verifyWebAuthnAuthentication', 'success', {
+      userId,
+      tenantId,
+      method: result.method,
+    });
+
     res.json({
       verified: true,
       method: result.method,
@@ -323,6 +465,10 @@ export const verifyWebAuthnAuthentication = async (req, res) => {
     console.error('[WebAuthn Authentication Verify] Error:', error);
 
     if (error.message.includes('locked')) {
+      logLedgerOutcome('verifyWebAuthnAuthentication', 'rejection', {
+        reason: 'locked',
+        message: error.message,
+      });
       return res.status(429).json({
         error: error.message,
         locked: true,
@@ -330,9 +476,17 @@ export const verifyWebAuthnAuthentication = async (req, res) => {
     }
 
     if (error.message.includes('expired') || error.message.includes('not found')) {
+      logLedgerOutcome('verifyWebAuthnAuthentication', 'rejection', {
+        reason: 'expired_or_not_found',
+        message: error.message,
+      });
       return res.status(400).json({ error: error.message });
     }
 
+    logLedgerOutcome('verifyWebAuthnAuthentication', 'retry', {
+      reason: 'dependency_failure',
+      message: error?.message,
+    });
     res.status(500).json({ error: error.message || 'Failed to verify WebAuthn authentication' });
   }
 };
@@ -348,11 +502,46 @@ export const listMfaMethods = async (req, res) => {
     const userId = req.user.userId || req.user.id;
     const tenantId = req.tenant?.id || req.user.tenantId;
 
+    const { page, limit, offset } = parsePagination(req.query);
+
     const methods = await mfaService.listMfaMethods(userId, tenantId);
 
-    res.json({ methods });
+    if (!Array.isArray(methods)) {
+      logLedgerOutcome('listMfaMethods', 'rejection', {
+        reason: 'dependency_returned_non_array',
+        userId,
+        tenantId,
+      });
+      return res.status(500).json({ error: 'Failed to retrieve MFA methods' });
+    }
+
+    const total = methods.length;
+    const paged = methods.slice(offset, offset + limit);
+
+    logLedgerOutcome('listMfaMethods', 'success', {
+      userId,
+      tenantId,
+      page,
+      limit,
+      total,
+    });
+
+    res.json(buildPaginatedResponse(paged, total, page, limit));
   } catch (error) {
     console.error('[List MFA Methods] Error:', error);
+
+    if (error && error.code === 'INVALID_PAGINATION') {
+      logLedgerOutcome('listMfaMethods', 'rejection', {
+        reason: 'invalid_pagination',
+        message: error.message,
+      });
+      return res.status(400).json({ error: error.message });
+    }
+
+    logLedgerOutcome('listMfaMethods', 'retry', {
+      reason: 'dependency_failure',
+      message: error?.message,
+    });
     res.status(500).json({ error: 'Failed to retrieve MFA methods' });
   }
 };
@@ -369,6 +558,12 @@ export const removeMfaMethod = async (req, res) => {
 
     await mfaService.removeMfaMethod(userId, tenantId, methodId);
 
+    logLedgerOutcome('removeMfaMethod', 'success', {
+      userId,
+      tenantId,
+      methodId,
+    });
+
     res.json({
       success: true,
       message: 'MFA method removed successfully',
@@ -377,9 +572,17 @@ export const removeMfaMethod = async (req, res) => {
     console.error('[Remove MFA Method] Error:', error);
 
     if (error.message.includes('not found')) {
+      logLedgerOutcome('removeMfaMethod', 'rejection', {
+        reason: 'not_found',
+        message: error.message,
+      });
       return res.status(404).json({ error: error.message });
     }
 
+    logLedgerOutcome('removeMfaMethod', 'retry', {
+      reason: 'dependency_failure',
+      message: error?.message,
+    });
     res.status(500).json({ error: 'Failed to remove MFA method' });
   }
 };
