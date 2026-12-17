@@ -6,12 +6,75 @@ import { buildPaginatedResponse, parsePagination } from '../../lib/pagination.js
 import { getUserActivity } from '../../services/userActivityService.js';
 import { isValidTimezone, toLocalISOString } from '../../lib/timezone.js';
 import { processAndStoreAvatar } from '../../services/avatarService.js';
+import { isValidStellarAddress } from '../../lib/stellar.js';
+import metrics from '../../lib/metrics.js';
 
 const STELLAR_ADDRESS_RE = /^G[A-Z2-7]{55}$/;
 
-function validateAddress(address, res) {
-  if (!STELLAR_ADDRESS_RE.test(address)) {
+const LEDGER_SETTLEMENT_OUTCOMES = {
+  SUBMISSION: 'submission',
+  CONFIRMATION: 'confirmation',
+  REJECTION: 'rejection',
+  RETRY: 'retry',
+  DEPENDENCY_FAILURE: 'dependency_failure',
+  INVALID_INPUT: 'invalid_input',
+};
+
+function recordLedgerSettlementOutcome(outcome, details = {}) {
+  const tags = {
+    outcome,
+    ...(details.operation ? { operation: details.operation } : {}),
+    ...(details.reason ? { reason: details.reason } : {}),
+  };
+
+  try {
+    if (typeof metrics?.increment === 'function') {
+      metrics.increment('escrow_ledger_settlement_total', tags);
+    } else if (typeof metrics?.counter === 'function') {
+      metrics.counter('escrow_ledger_settlement_total', 1, tags);
+    }
+  } catch (metricErr) {
+    logControllerError('users.ledgerSettlement.metrics', metricErr, details.req);
+  }
+
+  const logPayload = {
+    event: 'escrow_ledger_settlement',
+    outcome,
+    ...(details.operation ? { operation: details.operation } : {}),
+    ...(details.reason ? { reason: details.reason } : {}),
+    ...(details.address ? { address: details.address } : {}),
+  };
+
+  if (outcome === LEDGER_SETTLEMENT_OUTCOMES.DEPENDENCY_FAILURE || outcome === LEDGER_SETTLEMENT_OUTCOMES.REJECTION) {
+    logControllerError('users.ledgerSettlement', details.error ?? new Error(`ledger settlement ${outcome}`), details.req, logPayload);
+  } else if (typeof console !== 'undefined' && typeof console.info === 'function') {
+    console.info(JSON.stringify(logPayload));
+  }
+}
+
+function validateAddress(address, res, req) {
+  const valid = typeof address === 'string' && STELLAR_ADDRESS_RE.test(address) && isValidStellarAddress(address);
+  if (!valid) {
+    recordLedgerSettlementOutcome(LEDGER_SETTLEMENT_OUTCOMES.INVALID_INPUT, {
+      operation: 'validate_address',
+      reason: 'invalid_stellar_address',
+      address: typeof address === 'string' ? address : undefined,
+      req,
+    });
     res.status(400).json({ error: 'Invalid Stellar address' });
+    return false;
+  }
+  return true;
+}
+
+function validateLedgerPayload(payload, res, req, operation) {
+  if (!payload || typeof payload !== 'object') {
+    recordLedgerSettlementOutcome(LEDGER_SETTLEMENT_OUTCOMES.INVALID_INPUT, {
+      operation,
+      reason: 'invalid_payload',
+      req,
+    });
+    res.status(400).json({ error: 'Invalid request payload' });
     return false;
   }
   return true;
@@ -29,7 +92,7 @@ const ESCROW_SUMMARY_SELECT = {
 const getUserProfile = async (req, res) => {
   try {
     const { address } = req.params;
-    if (!validateAddress(address, res)) return;
+    if (!validateAddress(address, res, req)) return;
 
     const cacheKey = `users:profile:${address}`;
     const cached = await cache.get(cacheKey);
@@ -84,6 +147,13 @@ const getUserProfile = async (req, res) => {
     await cache.set(cacheKey, profile, 60);
     res.json(profile);
   } catch (err) {
+    recordLedgerSettlementOutcome(LEDGER_SETTLEMENT_OUTCOMES.DEPENDENCY_FAILURE, {
+      operation: 'get_user_profile',
+      reason: 'dependency_failure',
+      address: req.params?.address,
+      error: err,
+      req,
+    });
     logControllerError('users.getUserProfile', err, req);
     res.status(500).json({ error: err.message });
   }
@@ -92,7 +162,7 @@ const getUserProfile = async (req, res) => {
 const getUserEscrows = async (req, res) => {
   try {
     const { address } = req.params;
-    if (!validateAddress(address, res)) return;
+    if (!validateAddress(address, res, req)) return;
 
     const { role = 'all', status } = req.query;
     const { page, limit, skip } = parsePagination(req.query);
@@ -145,6 +215,13 @@ const getUserEscrows = async (req, res) => {
     await cache.set(cacheKey, result, 15);
     res.json(result);
   } catch (err) {
+    recordLedgerSettlementOutcome(LEDGER_SETTLEMENT_OUTCOMES.DEPENDENCY_FAILURE, {
+      operation: 'get_user_escrows',
+      reason: 'dependency_failure',
+      address: req.params?.address,
+      error: err,
+      req,
+    });
     logControllerError('users.getUserEscrows', err, req);
     res.status(500).json({ error: err.message });
   }
@@ -153,7 +230,7 @@ const getUserEscrows = async (req, res) => {
 const getUserStats = async (req, res) => {
   try {
     const { address } = req.params;
-    if (!validateAddress(address, res)) return;
+    if (!validateAddress(address, res, req)) return;
 
     const cacheKey = `users:stats:${address}`;
     const cached = await cache.get(cacheKey);
@@ -200,6 +277,13 @@ const getUserStats = async (req, res) => {
     await cache.set(cacheKey, stats, 120);
     res.json(stats);
   } catch (err) {
+    recordLedgerSettlementOutcome(LEDGER_SETTLEMENT_OUTCOMES.DEPENDENCY_FAILURE, {
+      operation: 'get_user_stats',
+      reason: 'dependency_failure',
+      address: req.params?.address,
+      error: err,
+      req,
+    });
     logControllerError('users.getUserStats', err, req);
     res.status(500).json({ error: err.message });
   }
@@ -233,11 +317,13 @@ const getMyLoginHistory = async (req, res) => {
 const updateUserProfile = async (req, res) => {
   try {
     const { address } = req.params;
-    if (!validateAddress(address, res)) return;
+    if (!validateAddress(address, res, req)) return;
 
     if (req.user?.address !== address) {
       return res.status(403).json({ error: 'Forbidden' });
     }
+
+    if (!validateLedgerPayload(req.body, res, req, 'update_user_profile')) return;
 
     const { displayName, bio, preferences, timezone } = req.body;
 
@@ -265,6 +351,14 @@ const updateUserProfile = async (req, res) => {
     cache.del(`users:profile:${address}`);
     res.json(updatedProfile);
   } catch (err) {
+    recordLedgerSettlementOutcome(LEDGER_SETTLEMENT_OUTCOMES.DEPENDENCY_FAILURE, {
+      operation: 'update_user_profile',
+      reason: 'dependency_failure',
+      address: req.params?.address,
+      error: err,
+      req,
+    });
+    logControllerError('users.updateUserProfile', err, req);
     res.status(500).json({ error: err.message });
   }
 };
@@ -272,7 +366,7 @@ const updateUserProfile = async (req, res) => {
 const uploadAvatar = async (req, res) => {
   try {
     const { address } = req.params;
-    if (!validateAddress(address, res)) return;
+    if (!validateAddress(address, res, req)) return;
 
     if (!req.file) {
       return res.status(400).json({ error: 'No file uploaded' });
@@ -293,6 +387,13 @@ const uploadAvatar = async (req, res) => {
     cache.del(`users:profile:${address}`);
     res.json(updatedProfile);
   } catch (err) {
+    recordLedgerSettlementOutcome(LEDGER_SETTLEMENT_OUTCOMES.DEPENDENCY_FAILURE, {
+      operation: 'upload_avatar',
+      reason: 'dependency_failure',
+      address: req.params?.address,
+      error: err,
+      req,
+    });
     logControllerError('users.uploadAvatar', err, req);
     res.status(500).json({ error: err.message });
   }
@@ -301,7 +402,7 @@ const uploadAvatar = async (req, res) => {
 const getUserActivityLog = async (req, res) => {
   try {
     const { address } = req.params;
-    if (!validateAddress(address, res)) return;
+    if (!validateAddress(address, res, req)) return;
 
     const { page = 1, limit = 20, category } = req.query;
     const tenantId = req.tenant?.id ?? '_global';
@@ -316,6 +417,13 @@ const getUserActivityLog = async (req, res) => {
 
     res.json(result);
   } catch (err) {
+    recordLedgerSettlementOutcome(LEDGER_SETTLEMENT_OUTCOMES.DEPENDENCY_FAILURE, {
+      operation: 'get_user_activity_log',
+      reason: 'dependency_failure',
+      address: req.params?.address,
+      error: err,
+      req,
+    });
     logControllerError('user.getUserActivityLog', err, req);
     res.status(500).json({ error: err.message });
   }
@@ -324,11 +432,13 @@ const getUserActivityLog = async (req, res) => {
 const changePassword = async (req, res) => {
   try {
     const { address } = req.params;
-    if (!validateAddress(address, res)) return;
+    if (!validateAddress(address, res, req)) return;
 
     if (req.user?.address !== address) {
       return res.status(403).json({ error: 'Forbidden' });
     }
+
+    if (!validateLedgerPayload(req.body, res, req, 'change_password')) return;
 
     const { currentPassword, password } = req.body;
 
@@ -352,6 +462,13 @@ const changePassword = async (req, res) => {
 
     res.json({ message: 'Password updated successfully' });
   } catch (err) {
+    recordLedgerSettlementOutcome(LEDGER_SETTLEMENT_OUTCOMES.DEPENDENCY_FAILURE, {
+      operation: 'change_password',
+      reason: 'dependency_failure',
+      address: req.params?.address,
+      error: err,
+      req,
+    });
     logControllerError('user.changePassword', err, req);
     res.status(500).json({ error: err.message });
   }
@@ -366,4 +483,11 @@ export default {
   getUserActivityLog,
   changePassword,
   getMyLoginHistory,
+};
+
+export const __testables = {
+  validateAddress,
+  validateLedgerPayload,
+  recordLedgerSettlementOutcome,
+  LEDGER_SETTLEMENT_OUTCOMES,
 };

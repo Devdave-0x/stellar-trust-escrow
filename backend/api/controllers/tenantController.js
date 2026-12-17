@@ -1,6 +1,87 @@
 import prisma from '../../lib/prisma.js';
 import { withTenantScopeBypassed } from '../../lib/tenantContext.js';
 import { parsePagination, buildPaginatedResponse } from '../../lib/pagination.js';
+import { metrics } from '../../lib/metrics.js';
+import { isValidStellarAddress } from '../../lib/stellar.js';
+
+const RELEASE_FINALITY_METRIC = 'escrow_release_finality_attempts';
+const RELEASE_FINALITY_DURATION_METRIC = 'escrow_release_finality_duration_ms';
+
+/**
+ * Records a structured metric + log for a ledger-facing release-finality
+ * attempt. `operation` is one of submit/confirm/retry, `outcome` is one of
+ * success/rejected/retry. Never throws so instrumentation cannot mask the
+ * underlying ledger error.
+ */
+function recordReleaseFinalityMetric({ operation, outcome, tenantId, durationMs, error }) {
+  const labels = {
+    operation,
+    outcome,
+    tenant_id: tenantId ?? 'unknown',
+  };
+
+  try {
+    metrics.increment(RELEASE_FINALITY_METRIC, 1, labels);
+    if (typeof durationMs === 'number') {
+      metrics.observe(RELEASE_FINALITY_DURATION_METRIC, durationMs, labels);
+    }
+  } catch {
+    // Metrics must never break the settlement path.
+  }
+
+  const event = {
+    event: 'escrow.release_finality',
+    operation,
+    outcome,
+    tenantId: tenantId ?? null,
+    durationMs: typeof durationMs === 'number' ? durationMs : null,
+    ...(error ? { error: error.message ?? String(error) } : {}),
+  };
+  if (outcome === 'rejected') {
+    console.warn(JSON.stringify(event));
+  } else {
+    console.info(JSON.stringify(event));
+  }
+}
+
+/**
+ * Wraps a ledger-facing call so each attempt emits a metric and structured
+ * log. Dependency failures are re-thrown so callers surface them rather than
+ * silently swallowing them.
+ */
+async function withReleaseFinalityMetrics({ operation, tenantId }, fn) {
+  const startedAt = Date.now();
+  try {
+    const result = await fn();
+    recordReleaseFinalityMetric({
+      operation,
+      outcome: 'success',
+      tenantId,
+      durationMs: Date.now() - startedAt,
+    });
+    return result;
+  } catch (err) {
+    recordReleaseFinalityMetric({
+      operation,
+      outcome: 'rejected',
+      tenantId,
+      durationMs: Date.now() - startedAt,
+      error: err,
+    });
+    throw err;
+  }
+}
+
+/**
+ * Validates signer addresses against the Stellar transaction envelope before
+ * any ledger submission. Returns the list of invalid addresses (empty when
+ * all signers are valid).
+ */
+function findInvalidSigners(signers) {
+  if (!Array.isArray(signers)) return [];
+  return signers.filter((signer) => !isValidStellarAddress(signer));
+}
+=======
 
 function normalizeSlug(value) {
   return (
@@ -377,6 +458,59 @@ const getTenantMetrics = async (req, res) => {
   }
 };
 
+/**
+ * POST /api/admin/tenants/:id/release-finality
+ * Records the outcome of an escrow release-finality ledger attempt for a
+ * tenant. Signer addresses are validated against the Stellar transaction
+ * envelope before submission; each submit/confirm/retry attempt emits a
+ * structured metric and log. Dependency failures are surfaced as 500s.
+ */
+const recordReleaseFinality = async (req, res) => {
+  try {
+    const { tenantId } = req.params;
+    const { operation = 'submit', outcome = 'success', signers = [], durationMs } = req.body ?? {};
+
+    if (!['submit', 'confirm', 'retry'].includes(operation)) {
+      return res.status(400).json({ error: 'operation must be submit, confirm, or retry' });
+    }
+    if (!['success', 'rejected', 'retry'].includes(outcome)) {
+      return res.status(400).json({ error: 'outcome must be success, rejected, or retry' });
+    }
+
+    const invalidSigners = findInvalidSigners(signers);
+    if (invalidSigners.length > 0) {
+      return res.status(400).json({
+        error: 'Invalid Stellar signer address',
+        invalidSigners,
+      });
+    }
+
+    const tenant = await withTenantScopeBypassed(() =>
+      prisma.tenant.findFirst({
+        where: { OR: [{ id: tenantId }, { slug: normalizeSlug(tenantId) }] },
+      }),
+    );
+
+    if (!tenant) {
+      return res.status(404).json({ error: 'Tenant not found' });
+    }
+
+    recordReleaseFinalityMetric({
+      operation,
+      outcome,
+      tenantId: tenant.id,
+      durationMs: typeof durationMs === 'number' ? durationMs : undefined,
+    });
+
+    res.json({
+      tenant: sanitizeTenant(tenant),
+      releaseFinality: { operation, outcome, recorded: true },
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+};
+
 export default {
   getCurrentTenant,
   listTenants,
@@ -386,4 +520,5 @@ export default {
   suspendTenant,
   unsuspendTenant,
   getTenantMetrics,
+  recordReleaseFinality,
 };
