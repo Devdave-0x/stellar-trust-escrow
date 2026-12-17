@@ -51,13 +51,16 @@ local cutoff = now - windowMs
 local cutoffArg = '(' .. cutoff
 redis.call('ZREMRANGEBYSCORE', key, 0, cutoffArg)
 local count = redis.call('ZCARD', key)
-if count >= limit then
+local existing = redis.call('ZSCORE', key, member)
+if not existing and count >= limit then
   local oldest = redis.call('ZRANGE', key, 0, 0, 'WITHSCORES')
-  return {0, tonumber(oldest[2]) or 0}
+  return {0, 0, tonumber(oldest[2]) or 0}
 end
-redis.call('ZADD', key, now, member)
+if not existing then
+  redis.call('ZADD', key, now, member)
+end
 redis.call('EXPIRE', key, expireSeconds)
-return {limit - count, 0}
+return {1, limit - redis.call('ZCARD', key), 0}
 `;
 
 function sanitizeLimiterError(err, fallback) {
@@ -83,6 +86,8 @@ class SlidingWindowStore {
     this._store = new Map();
     /** @type {Map<string, number>} */
     this._windowMsByKey = new Map();
+    /** @type {Map<string, { timestamp: number, windowMs: number }>} */
+    this._members = new Map();
     this._cleanupInterval = setInterval(() => this._cleanup(), 60_000);
     if (typeof this._cleanupInterval.unref === 'function') {
       this._cleanupInterval.unref();
@@ -107,6 +112,9 @@ class SlidingWindowStore {
         this._windowMsByKey.delete(key);
       }
     }
+    for (const [key, entry] of this._members.entries()) {
+      if (entry.timestamp < now - entry.windowMs) this._members.delete(key);
+    }
   }
 
   /**
@@ -126,6 +134,22 @@ class SlidingWindowStore {
     this._prune(ts, now - windowMs);
     ts.push(now);
     return ts.length;
+  }
+
+  /** Record an idempotency member at most once per limiter window. */
+  recordMember(key, member, windowMs, now = Date.now()) {
+    const memberKey = `${key}\u0000${member}`;
+    const existing = this._members.get(memberKey);
+    if (existing && existing.timestamp >= now - windowMs) {
+      return { count: this.count(key, windowMs, now), replayed: true };
+    }
+    this._members.set(memberKey, { timestamp: now, windowMs });
+    return { count: this.record(key, windowMs, now), replayed: false };
+  }
+
+  hasLiveMember(key, member, windowMs, now = Date.now()) {
+    const existing = this._members.get(`${key}\u0000${member}`);
+    return Boolean(existing && existing.timestamp >= now - windowMs);
   }
 
   /**
@@ -174,6 +198,7 @@ class SlidingWindowStore {
   clear() {
     this._store.clear();
     this._windowMsByKey.clear();
+    this._members.clear();
   }
 }
 
@@ -226,13 +251,23 @@ export function trackUsage(key, windowMs) {
 }
 let _redisFallbackWarned = false;
 
-function makeRedisMember(now) {
+function makeRedisMember(now, idempotencyKey) {
+  if (idempotencyKey) {
+    return `idempotency:${Buffer.from(idempotencyKey).toString('base64url')}`;
+  }
   return `${now}:${Math.random().toString(36).slice(2, 8)}`;
 }
 
-async function runRedisRateLimit(redisClient, key, windowMs, limit, now) {
+function normalizeIdempotencyKey(req) {
+  const key = req.headers['idempotency-key'];
+  if (typeof key !== 'string') return null;
+  const trimmed = key.trim();
+  return trimmed.length > 0 && trimmed.length <= 128 ? trimmed : null;
+}
+
+async function runRedisRateLimit(redisClient, key, windowMs, limit, now, idempotencyKey) {
   const expireSeconds = Math.max(1, Math.ceil(windowMs / 1000));
-  const member = makeRedisMember(now);
+  const member = makeRedisMember(now, idempotencyKey);
   const result = await redisClient.eval(
     RATE_LIMITER_LUA,
     1,
@@ -244,13 +279,14 @@ async function runRedisRateLimit(redisClient, key, windowMs, limit, now) {
     member,
   );
 
-  if (!Array.isArray(result) || result.length < 2) {
+  if (!Array.isArray(result) || result.length < 3) {
     throw new Error('Unexpected Redis rate limiter response');
   }
 
   return {
-    remaining: Number(result[0]),
-    oldest: Number(result[1] || 0),
+    allowed: Number(result[0]) === 1,
+    remaining: Number(result[1] || 0),
+    oldest: Number(result[2] || 0),
   };
 }
 
@@ -282,18 +318,26 @@ export function rateLimiter({
   return async (req, res, next) => {
     const now = Date.now();
     const key = `${keyPrefix}:${getKey(req)}`;
+    const idempotencyKey = normalizeIdempotencyKey(req);
 
     try {
       const client = redisClient || getRedisClient();
-      const { remaining, oldest } = await runRedisRateLimit(client, key, windowMs, limit, now);
+      const { allowed, remaining, oldest } = await runRedisRateLimit(
+        client,
+        key,
+        windowMs,
+        limit,
+        now,
+        idempotencyKey,
+      );
 
-      if (remaining === 0) {
+      if (!allowed) {
         const retryAfterMs = oldest ? oldest + windowMs - now : windowMs;
         return sendRateLimitError(res, message, Math.ceil(retryAfterMs / 1000));
       }
 
       res.set('X-RateLimit-Limit', String(limit));
-      res.set('X-RateLimit-Remaining', String(Math.max(0, remaining - 1)));
+      res.set('X-RateLimit-Remaining', String(Math.max(0, remaining)));
       res.set('X-RateLimit-Reset', String(Math.ceil((now + windowMs) / 1000)));
       return next();
     } catch (err) {
@@ -303,15 +347,19 @@ export function rateLimiter({
       }
 
       const count = slidingStore.count(key, windowMs, now);
-      if (count >= limit) {
+      const replayed = idempotencyKey
+        && slidingStore.hasLiveMember(key, idempotencyKey, windowMs, now);
+      if (count >= limit && !replayed) {
         const oldestTs = slidingStore.oldest(key);
         const retryAfterMs = oldestTs ? oldestTs + windowMs - now : windowMs;
         return sendRateLimitError(res, message, Math.ceil(retryAfterMs / 1000));
       }
 
-      slidingStore.record(key, windowMs, now);
+      const nextCount = idempotencyKey
+        ? slidingStore.recordMember(key, idempotencyKey, windowMs, now).count
+        : slidingStore.record(key, windowMs, now);
       res.set('X-RateLimit-Limit', String(limit));
-      res.set('X-RateLimit-Remaining', String(Math.max(0, limit - count - 1)));
+      res.set('X-RateLimit-Remaining', String(Math.max(0, limit - nextCount)));
       res.set('X-RateLimit-Reset', String(Math.ceil((now + windowMs) / 1000)));
       return next();
     }
