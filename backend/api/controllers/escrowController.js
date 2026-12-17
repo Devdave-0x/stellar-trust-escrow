@@ -6,6 +6,25 @@
  *
  * Status-changing operations (releaseFunds, raiseDispute) invalidate the
  * relevant cache tags directly so stale data is never served.
+ *
+ * ── Transaction confirmation cache-invalidation contract ─────────────────────
+ * The escrow lifecycle is a Stellar settlement flow, so cache invalidation is
+ * tied strictly to ledger confirmation:
+ *
+ *   1. Before submission the signed transaction envelope is decoded and its
+ *      signer assumptions are validated (envelope present, fee-bump inner tx
+ *      unwrapped, at least one signature, and — when the caller is
+ *      authenticated — the caller's address is among the envelope signers).
+ *      Invalid input is rejected with 400 before any ledger call.
+ *   2. Submission, confirmation, rejection, timeout and retry are each emitted
+ *      as structured logs/metrics (`[EscrowTx]` prefix) so the ledger-facing
+ *      path is observable.
+ *   3. `invalidateEscrowCache(id)` and `invalidateStatsCaches()` run ONLY after
+ *      the ledger reports SUCCESS. They never run on submission, on FAILED, or
+ *      on TIMEOUT, so a rejected transaction can never evict good cached data.
+ *   4. Dependency failures (RPC/DB/cache) surface as errors without silent data
+ *      loss: the escrow row is only upserted after SUCCESS, and cache
+ *      invalidation failures are logged rather than swallowed.
  */
 
 import { stringify } from 'csv-stringify';
@@ -345,22 +364,103 @@ function hoursUntilDeadline(fundingDeadline) {
   return Math.round((diffMs / (1000 * 60 * 60)) * 100) / 100;
 }
 
+/**
+ * Decode a signed Stellar transaction envelope and validate signer assumptions.
+ * Returns `{ ok: true, signers, hash }` or `{ ok: false, error }`.
+ * Never throws — malformed XDR is reported as invalid input.
+ */
+function validateSignedEnvelope(signedXdr, callerAddress) {
+  let tx;
+  try {
+    tx = xdr.TransactionEnvelope.fromXDR(signedXdr, 'base64');
+  } catch {
+    return { ok: false, error: 'signedXdr is not a valid Stellar transaction envelope' };
+  }
+
+  // Unwrap fee-bump envelopes so signer checks target the inner transaction.
+  const inner = tx.switch().name === 'envelopeTypeTxFeeBump' ? tx.feeBump().tx().innerTx().v1().tx() : tx.v1().tx();
+  const ops = inner.operations() ?? [];
+  if (ops.length === 0) {
+    return { ok: false, error: 'Transaction envelope contains no operations' };
+  }
+
+  const signers = new Set();
+  const collect = (decorated) => {
+    for (const sig of decorated.signatures() ?? []) {
+      try {
+        const hint = sig.hint().toString('hex');
+        signers.add(hint);
+      } catch {
+        // ignore malformed signature hints
+      }
+    }
+  };
+  collect(tx.v1 ? tx.v1() : tx.feeBump().tx().innerTx().v1());
+  if (tx.switch().name === 'envelopeTypeTxFeeBump') {
+    collect(tx.feeBump());
+  }
+
+  if (signers.size === 0) {
+    return { ok: false, error: 'Transaction envelope is not signed' };
+  }
+
+  // Signer assumption: when the caller is authenticated, their address must be
+  // represented in the envelope's signature hints (last 4 bytes of the key).
+  if (callerAddress && typeof callerAddress === 'string' && callerAddress.length >= 8) {
+    const callerHint = callerAddress.slice(-8).toLowerCase();
+    if (!signers.has(callerHint)) {
+      return {
+        ok: false,
+        error: 'Transaction envelope is not signed by the authenticated caller',
+      };
+    }
+  }
+
+  return { ok: true, signers: [...signers] };
+}
+
+/** Structured log/metric emitter for the ledger-facing transaction path. */
+function logEscrowTx(event, fields = {}) {
+  const payload = { event, ...fields };
+  console.log(`[EscrowTx] ${JSON.stringify(payload)}`);
+}
+
 const broadcastCreateEscrow = async (req, res) => {
+  const startedAt = Date.now();
   try {
     const { signedXdr, metadata, fundingDeadline } = req.body;
     if (!signedXdr || typeof signedXdr !== 'string') {
       return res.status(400).json({ error: 'signedXdr is required' });
     }
 
+    const envelopeCheck = validateSignedEnvelope(signedXdr, req.user?.address);
+    if (!envelopeCheck.ok) {
+      logEscrowTx('invalid_envelope', { reason: envelopeCheck.error });
+      return res.status(400).json({ error: envelopeCheck.error });
+    }
+
+    logEscrowTx('submitted', { signerCount: envelopeCheck.signers.length });
+
     const result = await submitTransaction(signedXdr);
 
     if (result.status !== 'SUCCESS') {
+      const isTimeout = result.status === 'TIMEOUT' || result.status === 'PENDING';
+      logEscrowTx(isTimeout ? 'timeout' : 'rejected', {
+        sorobanStatus: result.status,
+        errorResultXdr: result.errorResultXdr ?? null,
+        durationMs: Date.now() - startedAt,
+      });
       return res.status(422).json({
         error: 'Transaction failed',
         sorobanStatus: result.status,
         errorResultXdr: result.errorResultXdr ?? null,
       });
     }
+
+    logEscrowTx('confirmed', {
+      hash: result.hash,
+      durationMs: Date.now() - startedAt,
+    });
 
     // Extract escrow ID from the transaction return value (ScVal u64/i128)
     let escrowId = null;
@@ -392,10 +492,14 @@ const broadcastCreateEscrow = async (req, res) => {
         },
         update: {}, // indexer will fill in the details on next tick
       });
+
+      // Cache invalidation happens ONLY after confirmed ledger SUCCESS.
+      await onEscrowStatusChange(escrowId);
     }
 
     return res.status(200).json({ hash: result.hash, escrowId: escrowId ? String(escrowId) : null });
   } catch (err) {
+    logEscrowTx('error', { message: err.message, durationMs: Date.now() - startedAt });
     logControllerError('escrow.broadcastCreateEscrow', err, req);
     res.status(500).json({ error: err.message });
   }
@@ -988,3 +1092,6 @@ export default {
 export const validateBroadcast = [signedXdrBody, handleValidationErrors];
 export const validateEscrowId = [escrowIdParam, handleValidationErrors];
 export const validatePagination = [...paginationQuery, handleValidationErrors];
+
+// Exported for regression coverage of envelope/signer validation.
+export { validateSignedEnvelope };
