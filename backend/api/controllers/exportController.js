@@ -7,6 +7,88 @@ import exportService from '../../services/exportService.js';
 const LARGE_EXPORT_LIMIT_BYTES = 10 * 1024 * 1024;
 const VALID_EXPORT_FORMATS = ['csv', 'xlsx'];
 const VALID_ESCROW_STATUSES = ['Active', 'Completed', 'Disputed', 'Cancelled'];
+const STELLAR_ADDRESS_REGEX = /^G[A-Z2-7]{55}$/;
+const VALID_IMPORT_MODES = ['merge', 'replace'];
+const MAX_PAGE_LIMIT = 100;
+const MAX_EXPORT_RANGE_DAYS = 366;
+
+/**
+ * Structured failure telemetry for ledger-facing export operations.
+ * Emits a structured log line and increments a metric counter so that
+ * rejection, retry, and dependency failures are observable.
+ */
+const recordExportTelemetry = (event, context = {}, error) => {
+  const payload = {
+    event,
+    requestId: context.requestId ?? null,
+    tenantId: context.tenantId ?? null,
+    address: context.address ?? null,
+    route: context.route ?? null,
+    ...(error ? { error: error.message ?? String(error) } : {}),
+  };
+
+  if (typeof exportService.recordMetric === 'function') {
+    try {
+      exportService.recordMetric(`export.${event}`, 1, payload);
+    } catch (metricError) {
+      console.error('Export telemetry metric error:', metricError);
+    }
+  }
+
+  if (event.endsWith('_failure')) {
+    console.error('Export telemetry:', payload);
+  } else {
+    console.warn('Export telemetry:', payload);
+  }
+};
+
+const isValidStellarAddress = (address) =>
+  typeof address === 'string' && STELLAR_ADDRESS_REGEX.test(address);
+
+const parsePositiveInt = (value, fallback) => {
+  if (value === undefined || value === null || value === '') return fallback;
+  const parsed = Number(value);
+  if (!Number.isInteger(parsed) || parsed < 1) return null;
+  return parsed;
+};
+
+const parseDateBound = (value) => {
+  if (value === undefined || value === null || value === '') return { valid: true, date: null };
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return { valid: false, date: null };
+  return { valid: true, date };
+};
+
+/**
+ * Wraps an exportService call with retry + failure telemetry.
+ * Retries transient dependency failures, records retry/rejection/failure
+ * telemetry, and rethrows so callers surface a 500 instead of silent data loss.
+ */
+const callExportService = async (operation, context, fn, { retries = 1 } = {}) => {
+  let attempt = 0;
+  // eslint-disable-next-line no-constant-condition
+  while (true) {
+    try {
+      return await fn();
+    } catch (error) {
+      const isTransient = error?.transient === true || error?.retryable === true;
+      if (isTransient && attempt < retries) {
+        attempt += 1;
+        recordExportTelemetry('retry', { ...context, operation, attempt }, error);
+        continue;
+      }
+      recordExportTelemetry('dependency_failure', { ...context, operation }, error);
+      throw error;
+    }
+  }
+};
+
+const requestContext = (req, route) => ({
+  requestId: req.id ?? req.requestId ?? req.headers?.['x-request-id'] ?? null,
+  tenantId: req.tenant?.id ?? null,
+  route,
+});
+=======
 
 /**
  * Export Controller
@@ -18,36 +100,49 @@ const VALID_ESCROW_STATUSES = ['Active', 'Completed', 'Disputed', 'Cancelled'];
  * @route GET /api/users/:address/export
  */
 const exportUserData = async (req, res) => {
+  const context = requestContext(req, 'exportUserData');
   try {
     const { address } = req.params;
 
     // Validate address format (Stellar addresses start with G)
-    if (!address || !address.startsWith('G')) {
+    if (!isValidStellarAddress(address)) {
+      recordExportTelemetry('rejection', { ...context, address });
       return res.status(400).json({
         error: 'Invalid Stellar address format',
       });
     }
 
     if (req.user?.address !== address && !req.isAdmin) {
+      recordExportTelemetry('rejection', { ...context, address });
       return res.status(403).json({ error: 'Forbidden' });
     }
 
     const tenantId = req.tenant?.id;
-    const data = await exportService.exportUserData(address, { tenantId });
+    const data = await callExportService('exportUserData', { ...context, address }, () =>
+      exportService.exportUserData(address, { tenantId }),
+    );
+    if (!data) {
+      recordExportTelemetry('dependency_failure', { ...context, address }, new Error('Empty export payload'));
+      return res.status(500).json({ error: 'Failed to export user data' });
+    }
     const fileContent = exportService.generateExportFile(data);
 
     if (req.isAdmin) {
-      await exportService.logAdminExport(address, {
-        tenantId,
-        performedBy: req.adminId ?? req.user?.address ?? 'admin',
-      });
+      await callExportService('logAdminExport', { ...context, address }, () =>
+        exportService.logAdminExport(address, {
+          tenantId,
+          performedBy: req.adminId ?? req.user?.address ?? 'admin',
+        }),
+      );
     }
 
     if (Buffer.byteLength(fileContent, 'utf8') > LARGE_EXPORT_LIMIT_BYTES) {
-      const queued = await exportService.queueLargeExport(address, {
-        tenantId,
-        requestedBy: req.user?.address,
-      });
+      const queued = await callExportService('queueLargeExport', { ...context, address }, () =>
+        exportService.queueLargeExport(address, {
+          tenantId,
+          requestedBy: req.user?.address,
+        }),
+      );
       return res.status(202).json({
         status: 'queued',
         message: 'Export is larger than 10MB and will be delivered by email.',
@@ -69,31 +164,44 @@ const exportUserData = async (req, res) => {
  * @route POST /api/users/:address/import
  */
 const importUserData = async (req, res) => {
+  const context = requestContext(req, 'importUserData');
   try {
     const { address } = req.params;
-    const { data, mode = 'merge' } = req.body;
+    const { data, mode = 'merge' } = req.body ?? {};
 
     // Validate address format
-    if (!address || !address.startsWith('G')) {
+    if (!isValidStellarAddress(address)) {
+      recordExportTelemetry('rejection', { ...context, address });
       return res.status(400).json({
         error: 'Invalid Stellar address format',
       });
     }
 
     if (req.user?.address !== address) {
+      recordExportTelemetry('rejection', { ...context, address });
       return res.status(403).json({ error: 'Forbidden' });
     }
 
     // Validate import data
     if (!data) {
+      recordExportTelemetry('rejection', { ...context, address });
       return res.status(400).json({
         error: 'Missing data to import',
+      });
+    }
+
+    if (!VALID_IMPORT_MODES.includes(mode)) {
+      recordExportTelemetry('rejection', { ...context, address });
+      return res.status(400).json({
+        error: 'Invalid import mode',
+        details: [{ field: 'mode', message: `Must be one of: ${VALID_IMPORT_MODES.join(', ')}` }],
       });
     }
 
     // Validate the data structure
     const validation = exportService.validateImportData(data);
     if (!validation.isValid) {
+      recordExportTelemetry('rejection', { ...context, address });
       return res.status(400).json({
         error: 'Invalid data format',
         details: validation.errors,
@@ -101,7 +209,9 @@ const importUserData = async (req, res) => {
     }
 
     // Merge import data
-    const results = await exportService.mergeImportData(address, data, mode);
+    const results = await callExportService('mergeImportData', { ...context, address }, () =>
+      exportService.mergeImportData(address, data, mode),
+    );
 
     res.json({
       success: true,
@@ -120,36 +230,49 @@ const importUserData = async (req, res) => {
  * @route GET /api/users/:address/export/file
  */
 const downloadExportFile = async (req, res) => {
+  const context = requestContext(req, 'downloadExportFile');
   try {
     const { address } = req.params;
 
     // Validate address format
-    if (!address || !address.startsWith('G')) {
+    if (!isValidStellarAddress(address)) {
+      recordExportTelemetry('rejection', { ...context, address });
       return res.status(400).json({
         error: 'Invalid Stellar address format',
       });
     }
 
     if (req.user?.address !== address && !req.isAdmin) {
+      recordExportTelemetry('rejection', { ...context, address });
       return res.status(403).json({ error: 'Forbidden' });
     }
 
     const tenantId = req.tenant?.id;
-    const data = await exportService.exportUserData(address, { tenantId });
+    const data = await callExportService('exportUserData', { ...context, address }, () =>
+      exportService.exportUserData(address, { tenantId }),
+    );
+    if (!data) {
+      recordExportTelemetry('dependency_failure', { ...context, address }, new Error('Empty export payload'));
+      return res.status(500).json({ error: 'Failed to generate export file' });
+    }
     const fileContent = exportService.generateExportFile(data);
 
     if (req.isAdmin) {
-      await exportService.logAdminExport(address, {
-        tenantId,
-        performedBy: req.adminId ?? req.user?.address ?? 'admin',
-      });
+      await callExportService('logAdminExport', { ...context, address }, () =>
+        exportService.logAdminExport(address, {
+          tenantId,
+          performedBy: req.adminId ?? req.user?.address ?? 'admin',
+        }),
+      );
     }
 
     if (Buffer.byteLength(fileContent, 'utf8') > LARGE_EXPORT_LIMIT_BYTES) {
-      const queued = await exportService.queueLargeExport(address, {
-        tenantId,
-        requestedBy: req.user?.address,
-      });
+      const queued = await callExportService('queueLargeExport', { ...context, address }, () =>
+        exportService.queueLargeExport(address, {
+          tenantId,
+          requestedBy: req.user?.address,
+        }),
+      );
       return res.status(202).json({
         status: 'queued',
         message: 'Export is larger than 10MB and will be delivered by email.',
@@ -176,19 +299,23 @@ const downloadExportFile = async (req, res) => {
  * @route DELETE /api/users/:address/data
  */
 const deleteUserData = async (req, res) => {
+  const context = requestContext(req, 'deleteUserData');
   try {
     const { address } = req.params;
 
-    if (!address || !address.startsWith('G')) {
+    if (!isValidStellarAddress(address)) {
+      recordExportTelemetry('rejection', { ...context, address });
       return res.status(400).json({
         error: 'Invalid Stellar address format',
       });
     }
 
-    const result = await exportService.pseudonymizeUserData(address, {
-      tenantId: req.tenant?.id,
-      performedBy: req.adminId ?? 'admin',
-    });
+    const result = await callExportService('pseudonymizeUserData', { ...context, address }, () =>
+      exportService.pseudonymizeUserData(address, {
+        tenantId: req.tenant?.id,
+        performedBy: req.adminId ?? 'admin',
+      }),
+    );
 
     res.json({ success: true, ...result });
   } catch (error) {
@@ -204,22 +331,76 @@ const deleteUserData = async (req, res) => {
  * @route POST /api/v1/escrows/export
  */
 const createEscrowExport = async (req, res) => {
+  const context = requestContext(req, 'createEscrowExport');
   const errors = validationResult(req);
   if (!errors.isEmpty()) {
+    recordExportTelemetry('rejection', context);
     return res.status(400).json({ error: 'Invalid export request', details: errors.array() });
   }
 
   try {
-    const { format, dateFrom, dateTo, status } = req.body;
+    const { format, dateFrom, dateTo, status, limit, offset } = req.body ?? {};
 
-    const { jobId, estimatedSeconds } = await exportService.createExportJob({
-      format,
-      dateFrom,
-      dateTo,
-      status,
-      tenantId: req.tenant?.id,
-      requestedBy: req.user?.address,
-    });
+    const details = [];
+
+    if (!format || !VALID_EXPORT_FORMATS.includes(format)) {
+      details.push({
+        field: 'format',
+        message: `Must be one of: ${VALID_EXPORT_FORMATS.join(', ')}`,
+      });
+    }
+
+    if (status !== undefined && status !== null && status !== '' && !VALID_ESCROW_STATUSES.includes(status)) {
+      details.push({
+        field: 'status',
+        message: `Must be one of: ${VALID_ESCROW_STATUSES.join(', ')}`,
+      });
+    }
+
+    const from = parseDateBound(dateFrom);
+    const to = parseDateBound(dateTo);
+    if (!from.valid) details.push({ field: 'dateFrom', message: 'Invalid date' });
+    if (!to.valid) details.push({ field: 'dateTo', message: 'Invalid date' });
+    if (from.valid && to.valid && from.date && to.date) {
+      if (from.date > to.date) {
+        details.push({ field: 'dateFrom', message: 'dateFrom must be before dateTo' });
+      } else {
+        const rangeDays = (to.date.getTime() - from.date.getTime()) / (1000 * 60 * 60 * 24);
+        if (rangeDays > MAX_EXPORT_RANGE_DAYS) {
+          details.push({
+            field: 'dateTo',
+            message: `Date range must not exceed ${MAX_EXPORT_RANGE_DAYS} days`,
+          });
+        }
+      }
+    }
+
+    const parsedLimit = parsePositiveInt(limit, undefined);
+    if (parsedLimit === null || (parsedLimit !== undefined && parsedLimit > MAX_PAGE_LIMIT)) {
+      details.push({ field: 'limit', message: `Must be an integer between 1 and ${MAX_PAGE_LIMIT}` });
+    }
+    const parsedOffset = parsePositiveInt(offset, undefined);
+    if (offset !== undefined && offset !== null && offset !== '' && (parsedOffset === null || Number(offset) < 0)) {
+      details.push({ field: 'offset', message: 'Must be a non-negative integer' });
+    }
+
+    if (details.length > 0) {
+      recordExportTelemetry('rejection', context);
+      return res.status(400).json({ error: 'Invalid export request', details });
+    }
+
+    const { jobId, estimatedSeconds } = await callExportService('createExportJob', context, () =>
+      exportService.createExportJob({
+        format,
+        dateFrom,
+        dateTo,
+        status,
+        limit: parsedLimit,
+        offset: offset === undefined || offset === null || offset === '' ? undefined : Number(offset),
+        tenantId: req.tenant?.id,
+        requestedBy: req.user?.address,
+      }),
+    );
 
     return res.status(202).json({ jobId, estimatedSeconds });
   } catch (error) {
@@ -233,9 +414,18 @@ const createEscrowExport = async (req, res) => {
  * @route GET /api/v1/escrows/export/:jobId/status
  */
 const getEscrowExportStatus = async (req, res) => {
+  const context = requestContext(req, 'getEscrowExportStatus');
   try {
     const { jobId } = req.params;
-    const job = await exportService.getJobStatus(jobId);
+
+    if (!jobId || typeof jobId !== 'string' || jobId.trim().length === 0) {
+      recordExportTelemetry('rejection', context);
+      return res.status(400).json({ error: 'Invalid export job id' });
+    }
+
+    const job = await callExportService('getJobStatus', context, () =>
+      exportService.getJobStatus(jobId),
+    );
 
     if (!job) {
       return res.status(404).json({ error: 'Export job not found or expired' });
@@ -259,17 +449,31 @@ const getEscrowExportStatus = async (req, res) => {
  * @route GET /api/v1/escrows/export/:jobId/download
  */
 const downloadEscrowExport = async (req, res) => {
+  const context = requestContext(req, 'downloadEscrowExport');
   try {
     const { jobId } = req.params;
     const { expires, signature } = req.query;
 
+    if (!jobId || typeof jobId !== 'string' || jobId.trim().length === 0) {
+      recordExportTelemetry('rejection', context);
+      return res.status(400).json({ error: 'Invalid export job id' });
+    }
+
+    if (!expires || !signature) {
+      recordExportTelemetry('rejection', context);
+      return res.status(400).json({ error: 'Missing download signature or expiry' });
+    }
+
     const check = exportService.verifyDownloadSignature(jobId, expires, signature);
     if (!check.valid) {
+      recordExportTelemetry('rejection', context);
       const code = check.reason === 'expired' ? 410 : 403;
       return res.status(code).json({ error: `Download link ${check.reason}` });
     }
 
-    const job = await exportService.getJobStatus(jobId);
+    const job = await callExportService('getJobStatus', context, () =>
+      exportService.getJobStatus(jobId),
+    );
     if (!job || job.status !== 'done' || !job.filePath) {
       return res.status(404).json({ error: 'Export not available' });
     }
@@ -295,7 +499,14 @@ const downloadEscrowExport = async (req, res) => {
   }
 };
 
-export { VALID_EXPORT_FORMATS, VALID_ESCROW_STATUSES };
+export {
+  VALID_EXPORT_FORMATS,
+  VALID_ESCROW_STATUSES,
+  VALID_IMPORT_MODES,
+  isValidStellarAddress,
+  recordExportTelemetry,
+  callExportService,
+};
 
 export default {
   exportUserData,
