@@ -32,6 +32,110 @@ const MAX_KEY_ATTEMPTS = 5;
 const ATTEMPT_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
 const LOCK_MS = 30 * 60 * 1000; // 30 minutes
 
+/** Pagination defaults and hard upper bounds for admin list endpoints. */
+export const PAGINATION_DEFAULTS = Object.freeze({ page: 1, limit: 20 });
+export const PAGINATION_MAX_LIMIT = 100;
+
+/** Standard error envelope used by admin middleware. */
+function errorEnvelope(code, message, extra = {}) {
+  return { error: message, code, ...extra };
+}
+
+/**
+ * Parses and clamps pagination query parameters.
+ *
+ * - `page` must be an integer >= 1 (defaults to 1).
+ * - `limit` must be an integer >= 1, capped at PAGINATION_MAX_LIMIT (defaults to 20).
+ *
+ * Invalid values are rejected (never silently coerced) so callers can return a
+ * 400 error envelope instead of losing data.
+ *
+ * @param {Record<string, unknown>} query
+ * @returns {{ ok: true, page: number, limit: number } | { ok: false, code: string, message: string }}
+ */
+export function parsePagination(query = {}) {
+  const rawPage = query.page;
+  const rawLimit = query.limit;
+
+  let page = PAGINATION_DEFAULTS.page;
+  if (rawPage !== undefined && rawPage !== '') {
+    if (!/^\d+$/.test(String(rawPage))) {
+      return { ok: false, code: 'INVALID_PAGE', message: 'page must be a positive integer.' };
+    }
+    page = Number(rawPage);
+    if (!Number.isSafeInteger(page) || page < 1) {
+      return { ok: false, code: 'INVALID_PAGE', message: 'page must be a positive integer.' };
+    }
+  }
+
+  let limit = PAGINATION_DEFAULTS.limit;
+  if (rawLimit !== undefined && rawLimit !== '') {
+    if (!/^\d+$/.test(String(rawLimit))) {
+      return { ok: false, code: 'INVALID_LIMIT', message: 'limit must be a positive integer.' };
+    }
+    limit = Number(rawLimit);
+    if (!Number.isSafeInteger(limit) || limit < 1) {
+      return { ok: false, code: 'INVALID_LIMIT', message: 'limit must be a positive integer.' };
+    }
+    if (limit > PAGINATION_MAX_LIMIT) limit = PAGINATION_MAX_LIMIT;
+  }
+
+  return { ok: true, page, limit };
+}
+
+/**
+ * Validates that a Stellar transaction envelope carries the expected signer.
+ *
+ * Signer checks are aligned with the transaction envelope: the envelope must
+ * expose a `signatures` array and at least one signature must be produced by
+ * the expected signer key. Returns a structured result so callers can emit
+ * observable rejection signals instead of throwing.
+ *
+ * @param {object} envelope  Stellar transaction envelope (xdr or parsed form)
+ * @param {string} expectedSigner  Expected signer public key
+ * @returns {{ ok: true } | { ok: false, code: string, message: string }}
+ */
+export function validateEnvelopeSigner(envelope, expectedSigner) {
+  if (!envelope || typeof envelope !== 'object') {
+    return { ok: false, code: 'INVALID_ENVELOPE', message: 'Transaction envelope is required.' };
+  }
+  if (!Array.isArray(envelope.signatures)) {
+    return {
+      ok: false,
+      code: 'INVALID_ENVELOPE',
+      message: 'Transaction envelope is missing signatures.',
+    };
+  }
+  if (!expectedSigner || typeof expectedSigner !== 'string') {
+    return { ok: false, code: 'INVALID_SIGNER', message: 'Expected signer is required.' };
+  }
+  const matched = envelope.signatures.some((sig) => {
+    if (!sig || typeof sig !== 'object') return false;
+    const signer = sig.signer ?? sig.publicKey ?? sig.key;
+    return typeof signer === 'string' && safeEqual(signer, expectedSigner);
+  });
+  if (!matched) {
+    return {
+      ok: false,
+      code: 'SIGNER_MISMATCH',
+      message: 'Transaction envelope is not signed by the expected signer.',
+    };
+  }
+  return { ok: true };
+}
+
+/**
+ * Emits an observable ledger lifecycle signal (success, rejection, or retry).
+ *
+ * @param {'success'|'rejection'|'retry'} outcome
+ * @param {object} details
+ */
+export function emitLedgerSignal(outcome, details = {}) {
+  const level = outcome === 'success' ? 'info' : outcome === 'retry' ? 'warn' : 'error';
+  log[level]({ msg: `ledger_${outcome}`, outcome, ...details });
+}
+=======
+
 const bruteForce = createBruteForceGuard({
   prefix: 'admin-auth',
   maxAttempts: MAX_KEY_ATTEMPTS,
@@ -143,11 +247,25 @@ const adminAuth = async (req, res, next) => {
   next();
 };
 
+/**
+ * Middleware that validates pagination query parameters for admin list routes.
+ * Attaches `req.pagination = { page, limit }` on success, or responds with the
+ * standard error envelope on invalid input.
+ */
+export function adminPagination(req, res, next) {
+  const parsed = parsePagination(req.query);
+  if (!parsed.ok) {
+    return res.status(400).json(errorEnvelope(parsed.code, parsed.message));
+  }
+  req.pagination = { page: parsed.page, limit: parsed.limit };
+  return next();
+}
+
 export function optionalAdminAuth(req, _res, next) {
   const adminKey = process.env.ADMIN_API_KEY;
   const providedKey = req.headers['x-admin-api-key'];
 
-  if (adminKey && providedKey === adminKey) {
+  if (adminKey && providedKey && safeEqual(providedKey, adminKey)) {
     req.isAdmin = true;
     req.adminId = 'admin';
   }
