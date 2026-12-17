@@ -56,6 +56,36 @@ const RULES = [
 ];
 
 /**
+ * Evaluate a candidate without retaining it or producing side effects.
+ *
+ * Keeping this operation pure makes retried registration and recovery
+ * requests deterministic: the same candidate always yields the same rule
+ * result and no password-derived state is recorded by this middleware.
+ *
+ * @param {unknown} password
+ * @returns {{ valid: boolean, rules: Array<{rule: string, passed: boolean, description: string}> }}
+ */
+export function evaluatePasswordStrength(password) {
+  if (typeof password !== 'string' || password.length === 0) {
+    return {
+      valid: false,
+      rules: RULES.map((rule) => ({
+        rule: rule.rule,
+        passed: false,
+        description: rule.description,
+      })),
+    };
+  }
+
+  const rules = RULES.map((rule) => ({
+    rule: rule.rule,
+    passed: rule.test(password),
+    description: rule.description,
+  }));
+  return { valid: rules.every((rule) => rule.passed), rules };
+}
+
+/**
  * @param {{ field?: string, optional?: boolean }} [options]
  *   field    — name of the body field to validate (default: 'password')
  *   optional — if true, skip validation when the field is absent (default: false)
@@ -71,18 +101,13 @@ export function validatePasswordStrength(options = {}) {
       if (optional) return next();
       return res.status(400).json({
         error: 'Password does not meet strength requirements',
-        rules: RULES.map((r) => ({ rule: r.rule, passed: false, description: r.description })),
+        rules: evaluatePasswordStrength(password).rules,
       });
     }
 
-    const results = RULES.map((r) => ({
-      rule: r.rule,
-      passed: r.test(password),
-      description: r.description,
-    }));
+    const { valid, rules: results } = evaluatePasswordStrength(password);
 
-    const failed = results.filter((r) => !r.passed);
-    if (failed.length > 0) {
+    if (!valid) {
       return res.status(400).json({
         error: 'Password does not meet strength requirements',
         rules: results,

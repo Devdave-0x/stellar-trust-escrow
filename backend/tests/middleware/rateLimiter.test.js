@@ -82,6 +82,22 @@ describe('rateLimiter middleware', () => {
     expect(res.headers['retry-after']).toBeDefined();
   });
 
+  it('charges one rate-limit slot for an idempotent retry but rejects a new recovery key', async () => {
+    const app = buildApp({ limit: 1, keyPrefix: 'refund-recovery' });
+
+    await request(app).post('/api/v1/auth/login').set('Idempotency-Key', 'refund-1').expect(200);
+    const retry = await request(app)
+      .post('/api/v1/auth/login')
+      .set('Idempotency-Key', 'refund-1')
+      .expect(200);
+    expect(retry.headers['x-ratelimit-remaining']).toBe('0');
+
+    await request(app)
+      .post('/api/v1/auth/login')
+      .set('Idempotency-Key', 'refund-2')
+      .expect(429);
+  });
+
   it('returns 429 on POST /api/v1/auth/login after 5 requests in 15 minutes', async () => {
     const windowMs = 15 * 60 * 1000;
     const brokenRedis = { eval: async () => { throw new Error('Redis unavailable'); } };
