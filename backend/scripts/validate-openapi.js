@@ -54,6 +54,106 @@ function extractRoutesFromExpressApp(app) {
   return routes;
 }
 
+// Regression check: the documented Stellar settlement contract for the
+// health, kyc, relayer and reputation path modules must stay in the OpenAPI
+// spec. Each entry lists the path prefix and the keywords that must appear
+// somewhere in the serialized operations for that path.
+const SETTLEMENT_CONTRACT = [
+  {
+    path: '/health',
+    label: 'health (escrow state transition)',
+    keywords: [
+      'signer',
+      'envelope',
+      'ledger',
+      'submission',
+      'confirmation',
+      'recovery',
+      'success',
+      'rejection',
+      'retry',
+    ],
+  },
+  {
+    path: '/kyc',
+    label: 'kyc (transaction confirmation path)',
+    keywords: [
+      'signer',
+      'envelope',
+      'ledger',
+      'submission',
+      'confirmation',
+      'recovery',
+      'success',
+      'rejection',
+      'retry',
+      'cache invalidation',
+    ],
+  },
+  {
+    path: '/relayer',
+    label: 'relayer (release finality path)',
+    keywords: [
+      'signer',
+      'envelope',
+      'ledger',
+      'submission',
+      'confirmation',
+      'recovery',
+      'success',
+      'rejection',
+      'retry',
+      'structured metrics',
+    ],
+  },
+  {
+    path: '/reputation',
+    label: 'reputation (ledger settlement boundary)',
+    keywords: [
+      'signer',
+      'envelope',
+      'ledger',
+      'submission',
+      'confirmation',
+      'recovery',
+      'success',
+      'rejection',
+      'retry',
+      'request validation',
+      'failure telemetry',
+    ],
+  },
+];
+
+function checkSettlementContract(openapi) {
+  const missing = [];
+  const paths = openapi.paths || {};
+
+  for (const contract of SETTLEMENT_CONTRACT) {
+    const matchingPaths = Object.keys(paths).filter(
+      (p) => p === contract.path || p.startsWith(`${contract.path}/`)
+    );
+
+    if (matchingPaths.length === 0) {
+      missing.push(`${contract.label}: no OpenAPI path found for ${contract.path}`);
+      continue;
+    }
+
+    const serialized = JSON.stringify(
+      matchingPaths.map((p) => ({ path: p, operations: paths[p] }))
+    ).toLowerCase();
+
+    for (const keyword of contract.keywords) {
+      if (!serialized.includes(keyword.toLowerCase())) {
+        missing.push(`${contract.label}: missing "${keyword}" in ${matchingPaths.join(', ')}`);
+      }
+    }
+  }
+
+  return missing;
+}
+=======
+
 async function main() {
   try {
     console.log('Extracting Express routes...');
@@ -76,6 +176,15 @@ async function main() {
     // Uncomment to debug:
     // console.log('OpenAPI paths:', openapiRoutes);
 
+    console.log('\nChecking Stellar settlement contract for path modules...');
+    const contractMissing = checkSettlementContract(openapi);
+    if (contractMissing.length > 0) {
+      console.log('\n❌ Missing Stellar settlement contract assertions:');
+      contractMissing.forEach((m) => console.log(`  ${m}`));
+    } else {
+      console.log('✅ Stellar settlement contract assertions satisfied');
+    }
+
     const routeKey = (r) => `${r.method}:${r.path}`;
     const expressRouteSet = new Set(expressRoutes.map(routeKey));
     const openapiRouteSet = new Set(openapiRoutes.map(routeKey));
@@ -83,7 +192,7 @@ async function main() {
     const undocumented = expressRoutes.filter((r) => !openapiRouteSet.has(routeKey(r)));
     const ghost = openapiRoutes.filter((r) => !expressRouteSet.has(routeKey(r)));
 
-    let hasErrors = false;
+    let hasErrors = contractMissing.length > 0;
 
     if (undocumented.length > 0) {
       hasErrors = true;

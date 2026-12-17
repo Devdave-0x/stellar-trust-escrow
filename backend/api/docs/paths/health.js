@@ -168,6 +168,18 @@
  *       cache, Stellar network RPC, email queue, and WebSocket pool.
  *       Returns HTTP 200 for `ok` or `degraded`, HTTP 503 when a critical
  *       component (`db`) reports `error`.
+ *
+ *       Stellar settlement flow: signer checks are aligned with the Stellar
+ *       transaction envelope (source account, sequence number, fee, and
+ *       signature verification). Ledger submission, confirmation, and recovery
+ *       states are observable through the `stellar` component (`ledger`,
+ *       `latencyMs`, `error`), and ledger success, rejection, and retry
+ *       behavior are reflected in the component `status` (`ok`, `degraded`,
+ *       `error`).
+ *     x-audit: >
+ *       Health checks are logged with per-component status and Stellar ledger
+ *       context (ledger sequence, latency, and error) for authorization and
+ *       audit traceability.
  *     responses:
  *       200:
  *         description: Service is healthy or degraded but operational
@@ -206,11 +218,43 @@
  *                   activeConnections: 17
  *                   peakConnections: 45
  *       503:
- *         description: Service degraded — critical dependency (db) unreachable
+ *         description: >
+ *           Service degraded — critical dependency (db) unreachable, or the
+ *           Stellar ledger submission was rejected / is retrying.
  *         content:
  *           application/json:
  *             schema:
  *               $ref: '#/components/schemas/HealthResponse'
+ *             examples:
+ *               dependencyFailure:
+ *                 summary: Critical dependency (db) unreachable
+ *                 value:
+ *                   status: error
+ *                   timestamp: "2026-03-26T12:00:00.000Z"
+ *                   uptime: 3600
+ *                   version: "0.1.0"
+ *                   components:
+ *                     db:
+ *                       status: error
+ *                       latencyMs: 0
+ *                       pool: null
+ *                       error: "connection refused"
+ *               ledgerRejectedRetry:
+ *                 summary: Stellar ledger submission rejected and retrying
+ *                 value:
+ *                   status: degraded
+ *                   timestamp: "2026-03-26T12:00:00.000Z"
+ *                   uptime: 3600
+ *                   version: "0.1.0"
+ *                   components:
+ *                     db:
+ *                       status: ok
+ *                       latencyMs: 3
+ *                     stellar:
+ *                       status: degraded
+ *                       latencyMs: 1200
+ *                       ledger: 55432100
+ *                       error: "tx_bad_seq: retrying submission"
  *
  * /health/live:
  *   get:
@@ -236,6 +280,15 @@
  *       service can handle traffic. Returns HTTP 503 when the database is
  *       unavailable. Suitable for Kubernetes `readinessProbe` and load-balancer
  *       health checks.
+ *
+ *       For the Stellar settlement flow, readiness reflects whether ledger
+ *       submission, confirmation, and recovery can proceed: signer checks are
+ *       aligned with the Stellar transaction envelope (source account,
+ *       sequence, fee, and signature verification), and ledger success,
+ *       rejection, and retry states are surfaced via component status.
+ *     x-audit: >
+ *       Readiness checks are logged with component status and Stellar ledger
+ *       context for authorization and audit traceability.
  *     responses:
  *       200:
  *         description: Service is ready to serve traffic
@@ -245,4 +298,31 @@
  *               $ref: '#/components/schemas/ReadinessResponse'
  *       503:
  *         description: Service is not ready — critical dependency unavailable
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/ReadinessResponse'
+ *             examples:
+ *               dependencyFailure:
+ *                 summary: Critical dependency unavailable
+ *                 value:
+ *                   status: error
+ *                   timestamp: "2026-03-26T12:00:00.000Z"
+ *                   components:
+ *                     db:
+ *                       status: error
+ *                       latencyMs: 0
+ *                       error: "connection refused"
+ *               ledgerRejectedRetry:
+ *                 summary: Stellar ledger submission rejected and retrying
+ *                 value:
+ *                   status: degraded
+ *                   timestamp: "2026-03-26T12:00:00.000Z"
+ *                   components:
+ *                     db:
+ *                       status: ok
+ *                       latencyMs: 3
+ *                     cache:
+ *                       status: ok
+ *                       backend: redis
  */
