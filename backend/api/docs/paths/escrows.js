@@ -108,7 +108,21 @@
  *   post:
  *     tags: [Escrows]
  *     summary: Broadcast a pre-signed create_escrow transaction to Stellar
- *     description: Submit a signed XDR transaction envelope to the Stellar network to create an escrow on-chain.
+ *     description: >
+ *       Submit a signed XDR transaction envelope to the Stellar network to create an escrow on-chain.
+ *       Signer checks are aligned with the Stellar transaction envelope: the envelope's source account
+ *       and required signers are validated before submission, and a signature mismatch is rejected
+ *       without mutating local escrow state.
+ *
+ *       Ledger submission, confirmation, and recovery are observable through structured metrics:
+ *       `ledger_submission_outcome` (submitted/rejected), `ledger_confirmation_status`
+ *       (pending/confirmed/failed), `ledger_retry_count`, and `ledger_recovery_state`
+ *       (none/retrying/recovered/abandoned).
+ *
+ *       Retry and timeout semantics: transient network or ledger errors are retryable and are retried
+ *       with backoff up to the configured attempt limit; a timeout means the submission outcome is
+ *       unknown and the transaction hash must be reconciled against the ledger before retrying.
+ *       Terminal outcomes (invalid XDR, signer authorization failure, ledger rejection) are not retried.
  *     security:
  *       - BearerAuth: []
  *     requestBody:
@@ -121,7 +135,9 @@
  *             properties:
  *               signedXdr:
  *                 type: string
- *                 description: Base64-encoded signed Stellar transaction XDR
+ *                 description: >
+ *                   Base64-encoded signed Stellar transaction XDR. Must be signed by the envelope's
+ *                   required signers; unsigned or partially signed envelopes are rejected as terminal.
  *                 example: "AAAAAgAAAA..."
  *           examples:
  *             broadcast:
@@ -130,7 +146,10 @@
  *                 signedXdr: "AAAAAgAAAA..."
  *     responses:
  *       200:
- *         description: Transaction submitted successfully
+ *         description: >
+ *           Transaction submitted successfully. The response reports the ledger submission outcome
+ *           and confirmation status; if confirmation is still pending, the transaction hash can be
+ *           used to reconcile confirmation or recovery state.
  *         content:
  *           application/json:
  *             schema:
@@ -142,16 +161,55 @@
  *                 hash:
  *                   type: string
  *                   example: "abc123def456..."
+ *                 ledgerSubmissionOutcome:
+ *                   type: string
+ *                   description: Structured metric for the ledger submission outcome.
+ *                   enum: [submitted, rejected]
+ *                   example: "submitted"
+ *                 confirmationStatus:
+ *                   type: string
+ *                   description: Structured metric for ledger confirmation status.
+ *                   enum: [pending, confirmed, failed]
+ *                   example: "pending"
+ *                 retryCount:
+ *                   type: integer
+ *                   description: Structured metric counting ledger submission retries performed.
+ *                   example: 0
+ *                 recoveryState:
+ *                   type: string
+ *                   description: Structured metric for ledger-facing recovery state.
+ *                   enum: [none, retrying, recovered, abandoned]
+ *                   example: "none"
  *       400:
- *         description: Invalid or missing XDR
+ *         description: >
+ *           Invalid or missing XDR. Terminal outcome — not retryable; the caller must re-sign the
+ *           transaction envelope with the required signers before resubmitting.
  *         content:
  *           application/json:
  *             schema:
  *               $ref: '#/components/schemas/Error'
  *       401:
  *         $ref: '#/components/responses/Unauthorized'
+ *       408:
+ *         description: >
+ *           Ledger submission timed out. The outcome is unknown: do not blindly retry. Reconcile the
+ *           transaction hash against the ledger (recovery state `retrying`/`recovered`) before
+ *           resubmitting.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
  *       500:
  *         $ref: '#/components/responses/InternalError'
+ *       503:
+ *         description: >
+ *           Ledger dependency unavailable. Retryable outcome: the submission is retried with backoff
+ *           up to the configured attempt limit, and recovery state is tracked until the transaction
+ *           is confirmed or abandoned.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
  *
  * /api/escrows/{id}:
  *   get:
@@ -241,6 +299,13 @@
  *   get:
  *     tags: [Escrows]
  *     summary: Get a single milestone
+ *     description: >
+ *       Returns a single milestone. Milestone approval/release is the escrow release finality path:
+ *       release finality is only reached once the corresponding ledger transaction is confirmed.
+ *       Signer checks are aligned with the Stellar transaction envelope, and ledger submission,
+ *       confirmation, and recovery are observable via structured metrics
+ *       (`ledger_submission_outcome`, `ledger_confirmation_status`, `ledger_retry_count`,
+ *       `ledger_recovery_state`).
  *     security:
  *       - BearerAuth: []
  *     parameters:
@@ -258,17 +323,56 @@
  *           example: 0
  *     responses:
  *       200:
- *         description: Milestone details
+ *         description: >
+ *           Milestone details. When the milestone is in a release flow, the response may include
+ *           structured ledger metrics: `ledgerSubmissionOutcome` (submitted/rejected),
+ *           `confirmationStatus` (pending/confirmed/failed), `retryCount`, and `recoveryState`
+ *           (none/retrying/recovered/abandoned).
  *         content:
  *           application/json:
  *             schema:
- *               $ref: '#/components/schemas/Milestone'
+ *               allOf:
+ *                 - $ref: '#/components/schemas/Milestone'
+ *                 - type: object
+ *                   properties:
+ *                     ledgerSubmissionOutcome:
+ *                       type: string
+ *                       description: Structured metric for the ledger submission outcome.
+ *                       enum: [submitted, rejected]
+ *                     confirmationStatus:
+ *                       type: string
+ *                       description: Structured metric for ledger confirmation status.
+ *                       enum: [pending, confirmed, failed]
+ *                     retryCount:
+ *                       type: integer
+ *                       description: Structured metric counting ledger submission retries performed.
+ *                     recoveryState:
+ *                       type: string
+ *                       description: Structured metric for ledger-facing recovery state.
+ *                       enum: [none, retrying, recovered, abandoned]
  *       401:
  *         $ref: '#/components/responses/Unauthorized'
  *       404:
  *         $ref: '#/components/responses/NotFound'
+ *       408:
+ *         description: >
+ *           Ledger confirmation timed out for the milestone release. The outcome is unknown; reconcile
+ *           the transaction hash against the ledger before retrying the release.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
  *       500:
  *         $ref: '#/components/responses/InternalError'
+ *       503:
+ *         description: >
+ *           Ledger dependency unavailable. Retryable outcome: the release submission is retried with
+ *           backoff up to the configured attempt limit, and recovery state is tracked until the
+ *           release is confirmed or abandoned.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
  *
  * /api/escrows/{id}/milestones/{milestoneId}/history:
  *   get:
