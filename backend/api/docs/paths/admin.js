@@ -198,6 +198,13 @@
  *   post:
  *     tags: [Admin]
  *     summary: Resolve an open dispute
+ *     description: >
+ *       Resolves an open dispute by submitting a Stellar settlement transaction.
+ *       The request is idempotent: a duplicate `Idempotency-Key` returns the
+ *       original result without re-submitting to the ledger. Signer checks are
+ *       performed against the Stellar transaction envelope before submission.
+ *       Ledger submission, confirmation, and retry outcomes are observable via
+ *       the returned `ledgerStatus` and `transactionHash` fields.
  *     security:
  *       - AdminApiKey: []
  *     parameters:
@@ -208,6 +215,18 @@
  *         schema:
  *           type: integer
  *           example: 5
+ *       - name: Idempotency-Key
+ *         in: header
+ *         required: true
+ *         description: >
+ *           Client-generated UUID or opaque token identifying this resolution
+ *           attempt. Reusing the same key with an identical payload safely
+ *           returns the original result; reusing it with a different payload
+ *           is rejected with 409.
+ *         schema:
+ *           type: string
+ *           format: uuid
+ *           example: "3f1c2a9e-8b7d-4c6e-9f0a-1b2c3d4e5f60"
  *     requestBody:
  *       required: true
  *       content:
@@ -229,7 +248,9 @@
  *                 example: "Split equally due to partial delivery"
  *     responses:
  *       200:
- *         description: Dispute resolved
+ *         description: >
+ *           Dispute resolved and confirmed on the Stellar ledger (or the
+ *           original result replayed for a duplicate Idempotency-Key).
  *         content:
  *           application/json:
  *             schema:
@@ -237,12 +258,144 @@
  *               properties:
  *                 success:
  *                   type: boolean
+ *                 ledgerStatus:
+ *                   type: string
+ *                   enum: [confirmed, replayed]
+ *                   description: >
+ *                     `confirmed` when the ledger accepted the transaction;
+ *                     `replayed` when a duplicate Idempotency-Key returned the
+ *                     previously confirmed result.
+ *                 transactionHash:
+ *                   type: string
+ *                   description: Stellar transaction hash of the settlement
+ *                   example: "a1b2c3d4e5f6..."
  *       401:
  *         $ref: '#/components/responses/Unauthorized'
  *       403:
  *         $ref: '#/components/responses/Forbidden'
  *       404:
  *         $ref: '#/components/responses/NotFound'
+ *       409:
+ *         description: >
+ *           Idempotency conflict — the Idempotency-Key was already used with a
+ *           different request payload.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               type: object
+ *               properties:
+ *                 error:
+ *                   type: string
+ *                   example: "Idempotency key conflict"
+ *       422:
+ *         description: >
+ *           Ledger rejection — the Stellar transaction was rejected (e.g.
+ *           invalid signer envelope or insufficient balance). The request may
+ *           be retried with the same Idempotency-Key once corrected.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               type: object
+ *               properties:
+ *                 error:
+ *                   type: string
+ *                   example: "Ledger rejected transaction"
+ *                 ledgerStatus:
+ *                   type: string
+ *                   enum: [rejected]
+ *       500:
+ *         $ref: '#/components/responses/InternalError'
+ *
+ * /api/admin/refunds/{id}/recover:
+ *   post:
+ *     tags: [Admin]
+ *     summary: Recover a failed or pending refund
+ *     description: >
+ *       Retries a refund settlement on the Stellar ledger. The request is
+ *       idempotent: a duplicate `Idempotency-Key` returns the original result
+ *       without re-submitting to the ledger. Signer checks are performed
+ *       against the Stellar transaction envelope before submission. Ledger
+ *       submission, confirmation, and retry outcomes are observable via the
+ *       returned `ledgerStatus` and `transactionHash` fields.
+ *     security:
+ *       - AdminApiKey: []
+ *     parameters:
+ *       - name: id
+ *         in: path
+ *         required: true
+ *         description: Refund (escrow) ID
+ *         schema:
+ *           type: integer
+ *           example: 5
+ *       - name: Idempotency-Key
+ *         in: header
+ *         required: true
+ *         description: >
+ *           Client-generated UUID or opaque token identifying this recovery
+ *           attempt. Reusing the same key with an identical payload safely
+ *           returns the original result; reusing it with a different payload
+ *           is rejected with 409.
+ *         schema:
+ *           type: string
+ *           format: uuid
+ *           example: "3f1c2a9e-8b7d-4c6e-9f0a-1b2c3d4e5f60"
+ *     responses:
+ *       200:
+ *         description: >
+ *           Refund recovered and confirmed on the Stellar ledger (or the
+ *           original result replayed for a duplicate Idempotency-Key).
+ *         content:
+ *           application/json:
+ *             schema:
+ *               type: object
+ *               properties:
+ *                 success:
+ *                   type: boolean
+ *                 ledgerStatus:
+ *                   type: string
+ *                   enum: [confirmed, replayed]
+ *                   description: >
+ *                     `confirmed` when the ledger accepted the transaction;
+ *                     `replayed` when a duplicate Idempotency-Key returned the
+ *                     previously confirmed result.
+ *                 transactionHash:
+ *                   type: string
+ *                   description: Stellar transaction hash of the refund
+ *                   example: "a1b2c3d4e5f6..."
+ *       401:
+ *         $ref: '#/components/responses/Unauthorized'
+ *       403:
+ *         $ref: '#/components/responses/Forbidden'
+ *       404:
+ *         $ref: '#/components/responses/NotFound'
+ *       409:
+ *         description: >
+ *           Idempotency conflict — the Idempotency-Key was already used with a
+ *           different request payload.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               type: object
+ *               properties:
+ *                 error:
+ *                   type: string
+ *                   example: "Idempotency key conflict"
+ *       422:
+ *         description: >
+ *           Ledger rejection — the Stellar transaction was rejected (e.g.
+ *           invalid signer envelope or insufficient balance). The request may
+ *           be retried with the same Idempotency-Key once corrected.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               type: object
+ *               properties:
+ *                 error:
+ *                   type: string
+ *                   example: "Ledger rejected transaction"
+ *                 ledgerStatus:
+ *                   type: string
+ *                   enum: [rejected]
  *       500:
  *         $ref: '#/components/responses/InternalError'
  *

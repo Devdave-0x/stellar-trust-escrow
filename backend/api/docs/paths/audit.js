@@ -69,9 +69,33 @@
  *   get:
  *     tags: [Audit]
  *     summary: Export audit logs as CSV (admin only, max 10 000 rows)
+ *     description: |
+ *       Exports matching audit entries as CSV. The export request is idempotent:
+ *       clients SHOULD send an `Idempotency-Key` header so that retries after a
+ *       timeout or network failure do not produce duplicate export records.
+ *
+ *       Ledger observability: when an export is anchored on-chain, the server
+ *       submits a Stellar transaction whose envelope is signed by the configured
+ *       service signer (the signer set is derived from the transaction envelope,
+ *       not from request-supplied keys). Submission, confirmation, rejection and
+ *       retry outcomes are recorded in the audit trail and surfaced via the
+ *       `X-Ledger-Status` response header (`submitted`, `confirmed`, `rejected`,
+ *       `retrying`). A rejected transaction is retried with the same
+ *       idempotency key; a duplicate key replays the original result instead of
+ *       re-submitting to the ledger.
  *     security:
  *       - AdminApiKey: []
  *     parameters:
+ *       - name: Idempotency-Key
+ *         in: header
+ *         required: false
+ *         description: |
+ *           Client-generated unique key (e.g. UUID) used to deduplicate retried
+ *           export requests. Replaying the same key returns the original result
+ *           (same CSV payload and headers) without re-submitting to the ledger.
+ *         schema:
+ *           type: string
+ *           example: "3f1c9a2e-7b4d-4c8e-9a1f-2d6b8c0e5f7a"
  *       - name: category
  *         in: query
  *         schema:
@@ -100,12 +124,26 @@
  *           format: date-time
  *     responses:
  *       200:
- *         description: CSV file download
+ *         description: |
+ *           CSV file download. On a duplicate `Idempotency-Key`, the original
+ *           export result is replayed (no new ledger submission). The
+ *           `X-Ledger-Status` header reports the ledger outcome (`confirmed`
+ *           for a successful anchor, `rejected` if the ledger rejected the
+ *           transaction, `retrying` while a retry is pending).
  *         headers:
  *           Content-Disposition:
  *             schema:
  *               type: string
  *               example: 'attachment; filename="audit-export-1234567890.csv"'
+ *           X-Ledger-Status:
+ *             description: Ledger submission/confirmation state for the export anchor.
+ *             schema:
+ *               type: string
+ *               enum: [submitted, confirmed, rejected, retrying]
+ *           Idempotent-Replayed:
+ *             description: '`true` when this response is a replay of a prior request with the same Idempotency-Key.'
+ *             schema:
+ *               type: boolean
  *         content:
  *           text/csv:
  *             schema:
@@ -114,6 +152,15 @@
  *         $ref: '#/components/responses/Unauthorized'
  *       403:
  *         $ref: '#/components/responses/Forbidden'
+ *       409:
+ *         description: |
+ *           Idempotency conflict — the same `Idempotency-Key` was previously used
+ *           with different request parameters. The original result is not
+ *           overwritten and no ledger submission is made.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
  *       500:
  *         $ref: '#/components/responses/InternalError'
  *
