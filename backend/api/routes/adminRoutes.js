@@ -18,9 +18,77 @@ import disputeCategoryController from '../controllers/disputeCategoryController.
 import { getAuditLog, rotateSecrets } from '../../lib/secrets.js';
 import cache from '../../lib/cache.js';
 import auditRoutes from './auditRoutes.js';
+import { idempotencyMiddleware } from '../middleware/idempotency.js';
+import { getLogger } from '../../config/logger.js';
+import { adminOperationTimeoutSignalsTotal } from '../../lib/metrics.js';
+
+const log = getLogger();
+const DEFAULT_ADMIN_OPERATION_TIMEOUT_MS = 15_000;
+const MAX_ADMIN_OPERATION_TIMEOUT_MS = 60_000;
+
+function adminOperationTimeoutMs(value = process.env.ADMIN_OPERATION_TIMEOUT_MS) {
+  const parsed = Number(value ?? DEFAULT_ADMIN_OPERATION_TIMEOUT_MS);
+  if (!Number.isSafeInteger(parsed) || parsed < 1_000 || parsed > MAX_ADMIN_OPERATION_TIMEOUT_MS) {
+    return DEFAULT_ADMIN_OPERATION_TIMEOUT_MS;
+  }
+  return parsed;
+}
+
+function adminOperationName(req) {
+  const path = req.path;
+  if (path.startsWith('/users/')) return 'user_management';
+  if (path.startsWith('/arbiters/')) return 'arbiter_management';
+  if (path.startsWith('/disputes/')) return 'dispute_resolution';
+  if (path.startsWith('/tenants/')) return 'tenant_management';
+  if (path.startsWith('/announcements')) return 'announcements';
+  if (path.startsWith('/feature-flags') || path.startsWith('/flags')) return 'feature_flags';
+  if (path.startsWith('/escrows/')) return 'escrow_management';
+  if (path.startsWith('/stellar/')) return 'stellar_reconciliation';
+  if (path.startsWith('/keys/') || path.startsWith('/secrets/')) return 'key_management';
+  if (path.startsWith('/rate-limits/')) return 'rate_limits';
+  if (path === '/settings') return 'settings';
+  return 'admin_mutation';
+}
+
+/**
+ * Privileged mutations must not be retried blindly: callers may retry only
+ * with an Idempotency-Key, and controllers that call external services can
+ * opt into `req.adminOperationSignal` for cancellation. The timer does not
+ * manufacture a response, because an operation without abort support could
+ * otherwise commit after a timeout response was sent to the caller.
+ */
+function adminMutationPolicy(req, res, next) {
+  if (!['POST', 'PATCH', 'DELETE'].includes(req.method)) return next();
+
+  const timeoutMs = adminOperationTimeoutMs();
+  const operation = adminOperationName(req);
+  const controller = new AbortController();
+  req.adminOperationSignal = controller.signal;
+  res.setHeader('X-Retry-Policy', 'retry-with-idempotency-key');
+  res.setHeader('X-Operation-Timeout-Ms', String(timeoutMs));
+
+  const timer = setTimeout(() => {
+    controller.abort();
+    adminOperationTimeoutSignalsTotal.inc({ operation });
+    log.warn({
+      message: 'admin_operation_timeout_signal',
+      operation,
+      timeoutMs,
+      requestId: req.id,
+    });
+  }, timeoutMs);
+  const clearTimer = () => clearTimeout(timer);
+  res.once('finish', clearTimer);
+  res.once('close', clearTimer);
+  return next();
+}
 
 // Apply admin authentication to all routes in this file
 router.use(adminAuth);
+// Successful admin mutations with an Idempotency-Key are replay-safe for 24h;
+// requests without a key retain the existing backwards-compatible behavior.
+router.use(idempotencyMiddleware());
+router.use(adminMutationPolicy);
 
 router.use('/audit', auditRoutes);
 
