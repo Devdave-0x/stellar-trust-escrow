@@ -4,6 +4,18 @@
  */
 import IORedis from 'ioredis';
 
+/**
+ * Cache invalidation and confirmation boundary
+ * ---------------------------------------------
+ *
+ * Rate-limit sorted sets are admission-control state, not an escrow or ledger
+ * confirmation cache. A confirmed settlement must invalidate its escrow/domain
+ * cache tags in the owning controller, but must never delete these keys: doing
+ * so would let retries bypass rate limiting. Expired ZSET members are removed
+ * on every read/write; Redis loss intentionally fails open and is logged, so
+ * it cannot turn a temporary infrastructure fault into a signer failure.
+ */
+
 const redis = new IORedis(
   process.env.REDIS_URL ?? {
     host: process.env.REDIS_HOST || '127.0.0.1',
