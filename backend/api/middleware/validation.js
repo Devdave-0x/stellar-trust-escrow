@@ -2,6 +2,12 @@ import { validationResult, query, param, body } from 'express-validator';
 
 /** Maximum unsigned 64-bit integer (inclusive) for on-chain / DB escrow identifiers. */
 const U64_MAX = 18446744073709551615n;
+export const PAGINATION_BOUNDS = Object.freeze({
+  minPage: 1,
+  maxPage: 1_000_000,
+  minLimit: 1,
+  maxLimit: 100,
+});
 const VALIDATION_EMPTY_STATE = {
   title: 'Nothing matched the validation rules',
   description:
@@ -50,6 +56,30 @@ export function validate(chains) {
   };
 }
 
+/**
+ * Bounded pagination rules shared by collection routes.
+ *
+ * The hard page and limit caps prevent an untrusted request from creating an
+ * unbounded database offset or response. Controllers may use smaller limits,
+ * but cannot exceed these middleware guarantees.
+ */
+export function paginationLimitRule(limit = 'limit') {
+  return query(limit)
+    .optional({ values: 'falsy' })
+    .isInt({ min: PAGINATION_BOUNDS.minLimit, max: PAGINATION_BOUNDS.maxLimit })
+    .withMessage(`limit must be an integer between ${PAGINATION_BOUNDS.minLimit} and ${PAGINATION_BOUNDS.maxLimit}`);
+}
+
+export function paginationQueryRules({ page = 'page', limit = 'limit' } = {}) {
+  return [
+    query(page)
+      .optional({ values: 'falsy' })
+      .isInt({ min: PAGINATION_BOUNDS.minPage, max: PAGINATION_BOUNDS.maxPage })
+      .withMessage(`page must be an integer between ${PAGINATION_BOUNDS.minPage} and ${PAGINATION_BOUNDS.maxPage}`),
+    paginationLimitRule(limit),
+  ];
+}
+
 // ── Dispute API schemas (express-validator chains) ───────────────────────────
 
 /**
@@ -62,16 +92,7 @@ export function validate(chains) {
  *
  * Omitted or empty (falsy) values fall through to controller defaults.
  */
-export const disputeListQueryRules = [
-  query('page')
-    .optional({ values: 'falsy' })
-    .isInt({ min: 1, max: 1_000_000 })
-    .withMessage('page must be an integer between 1 and 1000000'),
-  query('limit')
-    .optional({ values: 'falsy' })
-    .isInt({ min: 1, max: 100 })
-    .withMessage('limit must be an integer between 1 and 100'),
-];
+export const disputeListQueryRules = paginationQueryRules();
 
 /**
  * GET /api/disputes/:escrowId — route parameter
@@ -126,10 +147,7 @@ export const searchQueryRules = [
     // pollute log output or corrupt Elasticsearch query strings.
     // eslint-disable-next-line no-control-regex
     .customSanitizer((v) => v.replace(/[\x00-\x1F\x7F]/g, '')),
-  query('limit')
-    .optional({ values: 'falsy' })
-    .isInt({ min: 1, max: 100 })
-    .withMessage('limit must be an integer between 1 and 100'),
+  paginationLimitRule(),
   query('from')
     .optional({ values: 'falsy' })
     .isInt({ min: 0 })

@@ -11,20 +11,81 @@
  * @module middleware/requireUser
  */
 
+import { createModuleLogger } from '../../config/logger.js';
+
 const STELLAR_ADDRESS_RE = /^G[A-Z2-7]{55}$/;
+const log = createModuleLogger('requireUser');
+
+/**
+ * Identity header validation does not call a remote signer or ledger service.
+ * Retrying a malformed or absent header would only repeat the same rejection,
+ * so the middleware deliberately has no retry budget and no timeout.
+ */
+export const REQUIRE_USER_RETRY_POLICY = Object.freeze({
+  retries: 0,
+  timeoutMs: 0,
+  retryable: false,
+});
+
+/**
+ * Metrics are optional infrastructure: authentication must continue even if
+ * the host application has no metrics sink or the sink is unavailable.
+ */
+export function recordRequireUserMetric(req, outcome) {
+  const labels = { outcome, method: req.method || 'UNKNOWN' };
+  const metrics = req.metrics || req.app?.locals?.metrics;
+  try {
+    metrics?.increment?.('escrow_user_identity_checks_total', labels);
+  } catch (error) {
+    log.warn({
+      message: 'require_user_metric_failed',
+      outcome,
+      requestId: req.requestId || req.correlationId || null,
+      error: error instanceof Error ? error.message : 'metric sink failure',
+    });
+  }
+  log.info({
+    message: 'require_user_identity_checked',
+    outcome,
+    method: labels.method,
+    requestId: req.requestId || req.correlationId || null,
+  });
+}
+
+function rejectIdentity(req, res, status, code, error) {
+  recordRequireUserMetric(req, code);
+  return res.status(status).json({
+    error,
+    code,
+    retryable: REQUIRE_USER_RETRY_POLICY.retryable,
+  });
+}
 
 const requireUser = (req, res, next) => {
   const address = req.headers['x-user-address'];
 
-  if (!address) {
-    return res.status(401).json({ error: 'x-user-address header is required.' });
+  if (typeof address !== 'string' || address.length === 0) {
+    return rejectIdentity(
+      req,
+      res,
+      401,
+      'USER_ADDRESS_REQUIRED',
+      'x-user-address header is required.',
+    );
   }
 
   if (!STELLAR_ADDRESS_RE.test(address)) {
-    return res.status(400).json({ error: 'x-user-address must be a valid Stellar address.' });
+    return rejectIdentity(
+      req,
+      res,
+      400,
+      'USER_ADDRESS_INVALID',
+      'x-user-address must be a valid Stellar address.',
+    );
   }
 
   req.userAddress = address;
+  recordRequireUserMetric(req, 'accepted');
   next();
 };
 

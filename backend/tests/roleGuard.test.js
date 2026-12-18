@@ -160,4 +160,20 @@ describe('checkPermission middleware', () => {
     expect(res.status).toHaveBeenCalledWith(403);
     expect(next).not.toHaveBeenCalled();
   });
+
+  it('rejects an invalid guard configuration before serving a request', () => {
+    expect(() => checkPermission('UnknownRole', 'create_escrow')).toThrow('known role');
+    expect(() => checkPermission(ROLES.CLIENT, '')).toThrow('non-empty action');
+  });
+
+  it('does not grant access for an unrecognised role in a token', () => {
+    const next = jest.fn();
+    const res = makeRes();
+    const req = makeReq(['UnknownRole']);
+
+    checkPermission(ROLES.CLIENT, 'create_escrow')(req, res, next);
+
+    expect(res.status).toHaveBeenCalledWith(403);
+    expect(next).not.toHaveBeenCalled();
+  });
 });
