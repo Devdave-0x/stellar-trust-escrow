@@ -33,6 +33,11 @@ Every response from a versioned endpoint includes an `X-API-Version` header indi
 X-API-Version: v1
 ```
 
+The version middleware records `api_version_requests_total` when the response
+finishes. Its labels are limited to the configured API version and the HTTP
+status class (`2xx`, `4xx`, or `5xx`), so dashboards can identify finality-path
+failures without logging or labelling user-supplied settlement data.
+
 ## Version support lifetime
 
 - Old versions are supported for **at least 6 months** after a new major version is released.

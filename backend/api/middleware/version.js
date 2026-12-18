@@ -2,10 +2,32 @@
  * Middleware to attach API version to the request and add it to the response headers.
  * @param {string} version - The version string, e.g. 'v1'
  */
+import { getLogger } from '../../config/logger.js';
+import { apiVersionRequestsTotal } from '../../lib/metrics.js';
+
+const log = getLogger();
+
 export const versioning = (version) => {
   return (req, res, next) => {
     req.apiVersion = version;
     res.setHeader('X-API-Version', version);
+
+    // Record finality only after a response is committed. This avoids counting
+    // a request as successful merely because it crossed the version boundary;
+    // a downstream settlement/controller failure still appears as a 5xx.
+    res.once('finish', () => {
+      const statusClass = `${Math.floor(res.statusCode / 100)}xx`;
+      apiVersionRequestsTotal.inc({ api_version: version, status_class: statusClass });
+
+      if (res.statusCode >= 500) {
+        log.error({
+          message: 'versioned_settlement_response_failed',
+          apiVersion: version,
+          statusCode: res.statusCode,
+          requestId: req.id,
+        });
+      }
+    });
     next();
   };
 };

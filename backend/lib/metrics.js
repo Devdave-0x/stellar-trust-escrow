@@ -304,6 +304,42 @@ export const errorsTotal = new client.Counter({
   registers: [register],
 });
 
+// ── Settlement-boundary metrics ────────────────────────────────────────────
+
+/**
+ * Version middleware is used ahead of settlement-facing API routes. Keep its
+ * labels deliberately bounded so version adoption and response outcomes can
+ * be monitored without accepting user-controlled values as metric labels.
+ */
+export const apiVersionRequestsTotal = new client.Counter({
+  name: 'api_version_requests_total',
+  help: 'Versioned API responses grouped by API version and status class',
+  labelNames: ['api_version', 'status_class'],
+  registers: [register],
+});
+
+/**
+ * Failed validation/authentication at sensitive admin escrow boundaries.
+ * `operation` and `reason` are selected from fixed route middleware values.
+ */
+export const adminEscrowBoundaryFailuresTotal = new client.Counter({
+  name: 'admin_escrow_boundary_failures_total',
+  help: 'Rejected admin escrow requests by operation and bounded failure reason',
+  labelNames: ['operation', 'reason'],
+  registers: [register],
+});
+
+/**
+ * Records explicit timeout signals for privileged route handling. A timeout
+ * signal is advisory unless a downstream operation supports AbortSignal.
+ */
+export const adminOperationTimeoutSignalsTotal = new client.Counter({
+  name: 'admin_operation_timeout_signals_total',
+  help: 'Admin mutation deadline signals by bounded operation name',
+  labelNames: ['operation'],
+  registers: [register],
+});
+
 // ── Compression Metrics ───────────────────────────────────────────────────────
 
 export const compressedResponsesTotal = new client.Counter({

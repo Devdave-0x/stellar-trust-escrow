@@ -52,6 +52,25 @@ The update is scoped to the caller's tenant: escrows in other tenants are report
 
 Only operators on the on-call or support rota should hold admin credentials. Never script this endpoint with a long-lived admin key in CI.
 
+## Retry and timeout policy
+
+All mutating `/api/admin` routes advertise `X-Retry-Policy:
+retry-with-idempotency-key` and `X-Operation-Timeout-Ms`. Send an
+`Idempotency-Key` when retrying a mutation: successful responses are replayed
+for the configured idempotency window, while an in-progress duplicate returns
+`409 IDEMPOTENCY_IN_FLIGHT`. Never blindly retry a signer- or state-changing
+operation without that key.
+
+The timeout is an abort signal available to downstream handlers, not evidence
+that a ledger-facing operation was rolled back. If a client loses the response,
+check the audit log and the on-chain/escrow state before retrying with the same
+key. `admin_operation_timeout_signals_total` records these deadline signals.
+
+Admin escrow routes additionally reject malformed IDs and overlong reasons or
+notes before database access. Rejections are counted by the bounded
+`admin_escrow_boundary_failures_total` metric; request contents are not used as
+metric labels.
+
 ## Request and response
 
 ```

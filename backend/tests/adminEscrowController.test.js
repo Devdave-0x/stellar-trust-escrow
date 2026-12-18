@@ -289,6 +289,30 @@ describe('Admin Escrow Routes', () => {
     });
   });
 
+  describe('settlement-boundary validation', () => {
+    it('rejects a malformed escrow id before controller/database work', async () => {
+      const app = createApp();
+      const res = await request(app)
+        .post('/api/admin/escrows/not-a-ledger-id/freeze')
+        .set('Authorization', `Bearer ${createAdminToken()}`)
+        .send({ reason: 'INC-1 preserve settlement finality' });
+
+      expect(res.status).toBe(400);
+      expect(res.body.code).toBe('ADMIN_ESCROW_REQUEST_INVALID');
+    });
+
+    it('rejects an overlong force-transition reason at the route boundary', async () => {
+      const app = createApp();
+      const res = await request(app)
+        .post('/api/admin/escrows/1/force-transition')
+        .set('Authorization', `Bearer ${createAdminToken()}`)
+        .send({ status: 'Active', reason: 'x'.repeat(1_001) });
+
+      expect(res.status).toBe(400);
+      expect(res.body.code).toBe('ADMIN_ESCROW_REQUEST_INVALID');
+    });
+  });
+
   describe('GET /api/admin/escrows', () => {
     it('returns 200 with empty list when no escrows', async () => {
       const app = createApp();
