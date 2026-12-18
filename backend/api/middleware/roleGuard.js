@@ -66,6 +66,23 @@ export function hasPermission(roles, action) {
   return Array.isArray(roles) && roles.some((r) => roleCanPerform(r, action));
 }
 
+function normalizedRoles(user) {
+  const supplied = Array.isArray(user?.roles) ? user.roles : user?.role ? [user.role] : [];
+  return [...new Set(supplied.filter((role) => Object.values(ROLES).includes(role)))];
+}
+
+function auditDecision(req, decision, { action, requiredRole, roles }) {
+  log.info({
+    message: 'rbac_authorization_decision',
+    decision,
+    action,
+    requiredRole,
+    roles,
+    requestId: req.requestId || req.correlationId || null,
+    path: req.path,
+  });
+}
+
 // ── Middleware factory ────────────────────────────────────────────────────────
 
 /**
@@ -78,11 +95,19 @@ export function hasPermission(roles, action) {
  * @param {string} action       — the specific action being guarded
  */
 export function checkPermission(requiredRole, action) {
+  if (!Object.values(ROLES).includes(requiredRole)) {
+    throw new TypeError('checkPermission requires a known role');
+  }
+  if (typeof action !== 'string' || action.length === 0) {
+    throw new TypeError('checkPermission requires a non-empty action');
+  }
+
   return (req, res, next) => {
     const user = req.user;
-    const roles = user?.roles ?? (user?.role ? [user.role] : []);
+    const roles = normalizedRoles(user);
 
     if (!user || roles.length === 0) {
+      auditDecision(req, 'denied_no_role', { action, requiredRole, roles });
       log.warn({ message: 'rbac_no_roles', action, requiredRole, path: req.path });
       return res.status(403).json({ error: 'Forbidden: no roles assigned.' });
     }
@@ -90,6 +115,7 @@ export function checkPermission(requiredRole, action) {
     // Check that the user holds the required role (or Admin)
     const holdsRole = roles.includes(requiredRole) || roles.includes(ROLES.ADMIN);
     if (!holdsRole) {
+      auditDecision(req, 'denied_missing_role', { action, requiredRole, roles });
       log.warn({
         message: 'rbac_role_missing',
         action,
@@ -103,6 +129,7 @@ export function checkPermission(requiredRole, action) {
 
     // Check that the role permits the specific action
     if (!hasPermission(roles, action)) {
+      auditDecision(req, 'denied_action', { action, requiredRole, roles });
       log.warn({
         message: 'rbac_action_denied',
         action,
@@ -114,6 +141,7 @@ export function checkPermission(requiredRole, action) {
       return res.status(403).json({ error: `Forbidden: action '${action}' not permitted.` });
     }
 
+    auditDecision(req, 'allowed', { action, requiredRole, roles });
     return next();
   };
 }
