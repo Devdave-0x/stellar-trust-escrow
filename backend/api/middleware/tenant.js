@@ -4,6 +4,11 @@ import { createModuleLogger } from '../../config/logger.js';
 
 const log = createModuleLogger('tenantMiddleware');
 
+export const DEFAULT_TENANT_PAGE_SIZE = 25;
+export const MAX_TENANT_PAGE_SIZE = 100;
+export const MAX_TENANT_PAGE = 10_000;
+const TENANT_RESOLUTION_KEY = Symbol('tenantResolutionKey');
+
 function buildTenantEmptyState({ title, description, action }) {
   return {
     title,
@@ -21,6 +26,37 @@ function extractHostname(req) {
   if (!rawHost) return null;
 
   return rawHost.split(',')[0].trim().split(':')[0].toLowerCase();
+}
+
+function boundedPositiveInteger(value, fallback, maximum) {
+  if (value === undefined) return fallback;
+  const parsed = Number(value);
+  return Number.isSafeInteger(parsed) && parsed > 0 && parsed <= maximum ? parsed : null;
+}
+
+/**
+ * Normalise tenant-scoped list pagination once at the middleware boundary.
+ * Controllers can consume `req.tenantPagination` without re-parsing untrusted
+ * query values or accepting an unbounded database offset.
+ */
+export function attachTenantPagination(req, res) {
+  const page = boundedPositiveInteger(req.query?.page, 1, MAX_TENANT_PAGE);
+  const limit = boundedPositiveInteger(req.query?.limit, DEFAULT_TENANT_PAGE_SIZE, MAX_TENANT_PAGE_SIZE);
+  if (page === null || limit === null) {
+    res.status(400).json({
+      error: `page must be 1-${MAX_TENANT_PAGE} and limit must be 1-${MAX_TENANT_PAGE_SIZE}`,
+      code: 'TENANT_PAGINATION_INVALID',
+    });
+    return false;
+  }
+  req.tenantPagination = { page, limit };
+  return true;
+}
+
+function tenantResolutionKey(req) {
+  const tenantId = typeof req.headers['x-tenant-id'] === 'string' ? req.headers['x-tenant-id'].trim() : '';
+  const tenantSlug = typeof req.headers['x-tenant-slug'] === 'string' ? req.headers['x-tenant-slug'].trim().toLowerCase() : '';
+  return `${tenantId}|${tenantSlug}|${extractHostname(req) || ''}`;
 }
 
 async function findTenant(req, database = prisma) {
@@ -99,6 +135,15 @@ export function createTenantMiddleware({ database = prisma, logger = log } = {})
   return async function tenantMiddleware(req, res, next) {
   try {
     if (!assertTenantFromAuthenticatedContext(req, res)) return;
+    if (!attachTenantPagination(req, res)) return;
+
+    // Middleware can be mounted both globally and beneath a tenant router.
+    // A repeated pass with the same request context is a no-op instead of a
+    // second database read, making retries inside a request idempotent.
+    const resolutionKey = tenantResolutionKey(req);
+    if (req[TENANT_RESOLUTION_KEY] === resolutionKey && req.tenant) {
+      return runWithTenantContext(req.tenant, () => next());
+    }
     const tenant = await findTenant(req, database);
 
     if (!tenant) {
@@ -131,6 +176,7 @@ export function createTenantMiddleware({ database = prisma, logger = log } = {})
     }
 
     req.tenant = tenant;
+    req[TENANT_RESOLUTION_KEY] = resolutionKey;
     res.locals.tenant = tenant;
     res.setHeader('X-Tenant-Slug', tenant.slug);
     logger.debug({ message: 'tenant_context_started', outcome: 'active' });
