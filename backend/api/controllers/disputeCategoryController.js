@@ -22,14 +22,27 @@ const CATEGORY_SELECT = {
 
 // === Public
 
-const listCategories = async (_req, res) => {
+const MAX_PAGE_SIZE = 100;
+
+const listCategories = async (req, res) => {
   try {
-    const categories = await prisma.disputeCategory.findMany({
-      where: { active: true },
-      select: CATEGORY_SELECT,
-      orderBy: { id: 'asc' },
+    const page = Math.min(Math.max(Number.parseInt(req.query?.page, 10) || 1, 1), 1_000_000);
+    const limit = Math.min(Math.max(Number.parseInt(req.query?.limit, 10) || MAX_PAGE_SIZE, 1), MAX_PAGE_SIZE);
+    const where = { active: true };
+
+    const [categories, total] = await Promise.all([
+      prisma.disputeCategory.findMany({
+        where,
+        select: CATEGORY_SELECT,
+        orderBy: { id: 'asc' },
+        skip: (page - 1) * limit,
+        take: limit,
+      }),
+      prisma.disputeCategory.count({ where }),
+    ]);
+    return respond.success(res, categories, {
+      pagination: { page, limit, total, hasMore: page * limit < total },
     });
-    return respond.success(res, categories);
   } catch (error) {
     logControllerError('listCategories', error);
     return respond.error(res, 500, 'INTERNAL_ERROR', 'Failed to list dispute categories');

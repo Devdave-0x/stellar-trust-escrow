@@ -3,6 +3,7 @@ import disputeController from '../controllers/disputeController.js';
 import { cacheResponse, invalidateOn, TTL } from '../middleware/cache.js';
 import authMiddleware from '../middleware/auth.js';
 import { requireMfa } from '../middleware/mfaAuth.js';
+import { disputeRouteRequestsTotal, disputeRouteDurationMs } from '../../lib/metrics.js';
 import { handleUploadError } from '../middleware/fileUpload.js';
 import {
   validate,
@@ -12,6 +13,25 @@ import {
 
 const router = express.Router();
 router.use(authMiddleware);
+
+/**
+ * Structured metrics for every dispute route (resolution, appeals, evidence).
+ * Recorded on response finish so the matched route pattern and final status are
+ * available; labels use the route pattern, never raw ids, to bound cardinality.
+ */
+router.use((req, res, next) => {
+  const startedAt = process.hrtime.bigint();
+  res.on('finish', () => {
+    const labels = {
+      method: req.method,
+      route: `${req.baseUrl}${req.route?.path ?? '(unmatched)'}`,
+      status_class: `${Math.floor(res.statusCode / 100)}xx`,
+    };
+    disputeRouteRequestsTotal.inc(labels);
+    disputeRouteDurationMs.observe(labels, Number(process.hrtime.bigint() - startedAt) / 1e6);
+  });
+  next();
+});
 
 // ── List / Get ────────────────────────────────────────────────────────────────
 
