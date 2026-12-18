@@ -92,6 +92,14 @@ export function idempotencyMiddleware() {
       return next();
     }
 
+    if (idempKey.length > 255 || !/^[A-Za-z0-9_\-:.]+$/.test(idempKey)) {
+      log.warn({ message: 'idempotency_key_invalid', path: req.path, length: idempKey.length });
+      return res.status(400).json({
+        error: 'Idempotency-Key must be 1-255 characters of [A-Za-z0-9_-:.]',
+        code: 'IDEMPOTENCY_KEY_INVALID',
+      });
+    }
+
     const key = buildKey(req);
     const lockKey = buildLockKey(key);
 
@@ -109,6 +117,7 @@ export function idempotencyMiddleware() {
       const locked = await cache.get(lockKey);
       if (locked) {
         log.warn({ message: 'idempotency_in_flight', key });
+        res.set('Retry-After', '1');
         return res.status(409).json({
           error: 'A request with this Idempotency-Key is already being processed. Retry after a moment.',
           code: 'IDEMPOTENCY_IN_FLIGHT',
