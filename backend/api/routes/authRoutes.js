@@ -13,7 +13,48 @@ import {
   cancelAccountDeletion,
 } from '../../services/accountDeletionService.js';
 
+/**
+ * Retry and timeout behavior
+ *
+ *   - Every request is bounded by AUTH_REQUEST_TIMEOUT_MS (default 15000; integers
+ *     1000–60000, otherwise the default). On expiry the client gets 504 with
+ *     `{ error: { code: 'AUTH_TIMEOUT', message, retryable: true } }` and a `Retry-After`
+ *     header (seconds, AUTH_RETRY_AFTER_SECONDS, default 3).
+ *   - The server never retries internally, and a timeout does not cancel the handler, so
+ *     the outcome of a state-changing call (verify, refresh, logout, password reset, email
+ *     verification, 2FA, session revocation, account deletion) is unknown after a 504:
+ *     check the session or account state before repeating it.
+ *   - `GET /sessions` and `POST /nonce` (which only issues a challenge) are safe to repeat.
+ *   - 4xx responses are final and must not be retried unchanged.
+ */
+function envInt(name, fallback, min, max) {
+  const raw = process.env[name];
+  const value = raw === undefined ? fallback : Number(raw);
+  return Number.isInteger(value) && value >= min && value <= max ? value : fallback;
+}
+
+function authTimeout(req, res, next) {
+  const timeoutMs = envInt('AUTH_REQUEST_TIMEOUT_MS', 15_000, 1_000, 60_000);
+  const retryAfter = envInt('AUTH_RETRY_AFTER_SECONDS', 3, 1, 3_600);
+  const timer = setTimeout(() => {
+    if (res.headersSent) return;
+    res.set('Retry-After', String(retryAfter));
+    res.status(504).json({
+      error: {
+        code: 'AUTH_TIMEOUT',
+        message: `Authentication request timed out after ${timeoutMs}ms`,
+        retryable: true,
+      },
+    });
+  }, timeoutMs);
+  timer.unref?.();
+  res.on('finish', () => clearTimeout(timer));
+  res.on('close', () => clearTimeout(timer));
+  next();
+}
+
 const router = express.Router();
+router.use(authTimeout);
 
 /** POST /api/auth/nonce — request a challenge nonce */
 router.post('/nonce', validate(nonceSchema), authController.getNonce);
