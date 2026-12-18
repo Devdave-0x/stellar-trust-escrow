@@ -61,6 +61,10 @@ const RULES = [
  *   optional — if true, skip validation when the field is absent (default: false)
  * @returns {import('express').RequestHandler}
  */
+import { createModuleLogger } from '../../config/logger.js';
+
+const log = createModuleLogger('passwordStrength');
+
 export function validatePasswordStrength(options = {}) {
   const { field = 'password', optional = false } = options;
 
@@ -75,6 +79,11 @@ export function validatePasswordStrength(options = {}) {
       });
     }
 
+    if (typeof password !== 'string') {
+      log.warn({ message: 'password_strength_invalid_type', path: req.path, field });
+      return res.status(400).json({ error: 'Password must be a string' });
+    }
+
     const results = RULES.map((r) => ({
       rule: r.rule,
       passed: r.test(password),
@@ -83,6 +92,12 @@ export function validatePasswordStrength(options = {}) {
 
     const failed = results.filter((r) => !r.passed);
     if (failed.length > 0) {
+      log.info({
+        message: 'password_strength_rejected',
+        path: req.path,
+        userId: req.user?.userId,
+        failedRules: failed.map((r) => r.rule),
+      });
       return res.status(400).json({
         error: 'Password does not meet strength requirements',
         rules: results,

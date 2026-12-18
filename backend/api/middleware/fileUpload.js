@@ -123,6 +123,8 @@ const ipfsUploadMiddleware = async (req, res, next) => {
   if (!req.files || req.files.length === 0) return next();
 
   const disputeId = req.dispute?.id;
+  const startedAt = Date.now();
+  const totalBytes = req.files.reduce((sum, f) => sum + (f.size || 0), 0);
 
   try {
     const uploadResults = await Promise.all(
@@ -167,9 +169,23 @@ const ipfsUploadMiddleware = async (req, res, next) => {
     );
 
     req.ipfsUploadResults = uploadResults;
+    log.info({
+      message: 'ipfs_upload_completed',
+      disputeId,
+      fileCount: req.files.length,
+      totalBytes,
+      durationMs: Date.now() - startedAt,
+    });
     next();
   } catch (error) {
-    console.error('IPFS upload error:', error);
+    log.error({
+      message: 'ipfs_upload_failed',
+      disputeId,
+      fileCount: req.files.length,
+      totalBytes,
+      durationMs: Date.now() - startedAt,
+      error: error.message,
+    });
     res
       .status(500)
       .json({ error: 'IPFS upload failed', message: 'Unable to upload files to IPFS' });

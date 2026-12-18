@@ -22,6 +22,17 @@ const MFA_SESSION_DURATION = 30 * 60 * 1000; // 30 minutes
  *   router.post('/admin/users/:id/ban', authMiddleware, requireMfa, adminController.banUser)
  *   router.patch('/admin/settings', authMiddleware, requireMfa, adminController.updateSettings)
  */
+const MFA_CACHE_TIMEOUT_MS = Number(process.env.MFA_CACHE_TIMEOUT_MS) || 2000;
+
+/** Reject if `promise` does not settle within `ms` milliseconds (no implicit retry). */
+function withTimeout(promise, ms) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`timed out after ${ms}ms`)), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
 export async function requireMfa(req, res, next) {
   try {
     // Check if this is an admin request
@@ -79,7 +90,13 @@ export async function requireMfa(req, res, next) {
 
     // Check if user has completed MFA in this session
     const mfaSessionKey = `mfa:session:${userId}`;
-    const mfaSession = await cache.get(mfaSessionKey);
+    let mfaSession = null;
+    try {
+      mfaSession = await withTimeout(cache.get(mfaSessionKey), MFA_CACHE_TIMEOUT_MS);
+    } catch (cacheErr) {
+      // Fail closed: fall through to explicit MFA token verification
+      console.warn('[mfaAuth] mfa_session_lookup_failed', { userId, error: cacheErr.message });
+    }
 
     if (mfaSession && mfaSession.verified) {
       // Valid MFA session exists, extend it
