@@ -328,4 +328,21 @@ export const compressionRatio = new client.Histogram({
   registers: [register],
 });
 
+// ── Dispute Route Metrics ─────────────────────────────────────────────────────
+
+export const disputeRouteRequestsTotal = new client.Counter({
+  name: 'dispute_route_requests_total',
+  help: 'Total dispute API requests by route, method and status class (release finality path)',
+  labelNames: ['method', 'route', 'status_class'],
+  registers: [register],
+});
+
+export const disputeRouteDurationMs = new client.Histogram({
+  name: 'dispute_route_duration_ms',
+  help: 'Duration of dispute API requests in milliseconds',
+  labelNames: ['method', 'route', 'status_class'],
+  buckets: [5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000],
+  registers: [register],
+});
+
 export { register };
