@@ -19,6 +19,21 @@ import { getAuditLog, rotateSecrets } from '../../lib/secrets.js';
 import cache from '../../lib/cache.js';
 import auditRoutes from './auditRoutes.js';
 
+/**
+ * Cache invalidation contract for transaction-confirmation consumers
+ * -----------------------------------------------------------------
+ *
+ * Admin mutations must invalidate the resource tag (`escrows`, `disputes`,
+ * or `reputation`) and the relevant admin-list prefix before a client treats
+ * a settlement as confirmed.  The controllers own those invalidations because
+ * they know which rows changed.  This router deliberately does not flush cache
+ * on reads: a read may be served from cache while the ledger/indexer catches
+ * up, and callers should refetch after their confirmed mutation response.
+ *
+ * The manual DELETE /cache endpoint below is recovery-only.  Prefer a scoped
+ * tag or prefix; a full flush is reserved for reconciliation or incident work.
+ */
+
 // Apply admin authentication to all routes in this file
 router.use(adminAuth);
 

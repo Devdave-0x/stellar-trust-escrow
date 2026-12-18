@@ -195,12 +195,21 @@ const listAttachments = async (req, res) => {
         .json({ error: `entityType must be one of: ${ENTITY_TYPES.join(', ')}.` });
     }
 
-    const attachments = await prisma.attachment.findMany({
+    // The route parser guarantees these upper bounds for HTTP callers.  Keep
+    // a defensive default for direct/internal controller callers as well.
+    const { page = 1, limit = 25 } = req.attachmentPagination ?? {};
+    const rows = await prisma.attachment.findMany({
       where: { entityType, entityId: String(entityId), deletedAt: null },
       orderBy: { createdAt: 'desc' },
+      skip: (page - 1) * limit,
+      // Fetch one extra row so the response can expose a cursor-free next-page
+      // signal without an additional count query.
+      take: limit + 1,
     });
 
-    res.json({ attachments });
+    const hasMore = rows.length > limit;
+    const attachments = hasMore ? rows.slice(0, limit) : rows;
+    res.json({ attachments, pagination: { page, limit, hasMore } });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }

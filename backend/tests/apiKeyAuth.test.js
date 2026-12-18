@@ -68,6 +68,7 @@ jest.unstable_mockModule('../lib/prisma.js', () => ({ default: prismaMock }));
 
 const { default: apiKeyAuth } = await import('../api/middleware/apiKeyAuth.js');
 const { default: apiKeyController } = await import('../api/controllers/apiKeyController.js');
+const { standardizeApiKeyErrors } = await import('../api/routes/apiKeyRoutes.js');
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -124,6 +125,48 @@ async function seedKey({ userId = ADDRESS_A, allowedIps = [], revokedAt = null }
 beforeEach(() => {
   apiKeys.length = 0;
   Object.values(prismaMock.apiKey).forEach((fn) => fn.mockClear());
+});
+
+describe('apiKeyRoutes error envelope', () => {
+  it('normalizes legacy string errors with a stable code and request id', () => {
+    const req = { id: 'request-123' };
+    const res = {
+      statusCode: 401,
+      json(payload) {
+        this.body = payload;
+        return this;
+      },
+    };
+    const next = jest.fn();
+
+    standardizeApiKeyErrors(req, res, next);
+    res.json({ error: 'Authentication required' });
+
+    expect(next).toHaveBeenCalledTimes(1);
+    expect(res.body).toEqual({
+      error: {
+        code: 'API_KEY_AUTHENTICATION_REQUIRED',
+        message: 'Authentication required',
+        requestId: 'request-123',
+      },
+    });
+  });
+
+  it('leaves successful payloads unchanged', () => {
+    const req = {};
+    const res = {
+      statusCode: 200,
+      json(payload) {
+        this.body = payload;
+        return this;
+      },
+    };
+
+    standardizeApiKeyErrors(req, res, () => {});
+    res.json({ data: [{ id: 'key_1' }] });
+
+    expect(res.body).toEqual({ data: [{ id: 'key_1' }] });
+  });
 });
 
 // ── Tests ────────────────────────────────────────────────────────────────────

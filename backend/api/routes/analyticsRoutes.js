@@ -3,6 +3,20 @@ const router = express.Router();
 import adminAuth from '../middleware/adminAuth.js';
 import analyticsController from '../controllers/analyticsController.js';
 
+/**
+ * Cache invalidation contract for transaction-confirmation consumers
+ * -----------------------------------------------------------------
+ *
+ * Analytics endpoints are read-only snapshots.  They never invalidate cache
+ * themselves and can temporarily lag a confirmed Stellar transaction while
+ * the indexer processes its ledger.  A mutation that changes escrow status,
+ * volume, a dispute, or a resolution must invalidate its domain cache tag in
+ * the owning controller; the next analytics read then repopulates from the
+ * durable database state.  Do not use analytics reads as a confirmation
+ * signal: use the transaction/escrow confirmation endpoint first, then refetch
+ * analytics after the mutation response.
+ */
+
 // Apply admin authentication to all routes
 router.use(adminAuth);
 
