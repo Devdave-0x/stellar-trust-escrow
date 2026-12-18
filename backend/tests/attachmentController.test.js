@@ -23,6 +23,10 @@ jest.unstable_mockModule('@aws-sdk/s3-request-presigner', () => ({
 
 const { default: attachmentController } =
   await import('../api/controllers/attachmentController.js');
+const {
+  attachmentListPagination,
+  MAX_ATTACHMENT_PAGE_SIZE,
+} = await import('../api/routes/attachmentRoutes.js');
 
 const UPLOADER = `G${'A'.repeat(55)}`;
 const OTHER_USER = `G${'B'.repeat(55)}`;
@@ -44,6 +48,29 @@ function createResponse() {
 
 beforeEach(() => {
   jest.clearAllMocks();
+});
+
+describe('attachment list pagination route guard', () => {
+  it('sets defaults before the controller queries storage', () => {
+    const req = { query: {} };
+    const res = createResponse();
+    const next = jest.fn();
+
+    attachmentListPagination(req, res, next);
+
+    expect(req.attachmentPagination).toEqual({ page: 1, limit: 25 });
+    expect(next).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects page sizes above the documented upper bound', () => {
+    const req = { query: { limit: String(MAX_ATTACHMENT_PAGE_SIZE + 1) } };
+    const res = createResponse();
+
+    attachmentListPagination(req, res, jest.fn());
+
+    expect(res.statusCode).toBe(400);
+    expect(res.body.error).toContain(`1-${MAX_ATTACHMENT_PAGE_SIZE}`);
+  });
 });
 
 describe('uploadAttachment', () => {
@@ -193,9 +220,29 @@ describe('listAttachments', () => {
     expect(prismaMock.attachment.findMany).toHaveBeenCalledWith(
       expect.objectContaining({
         where: { entityType: 'escrow', entityId: '7', deletedAt: null },
+        skip: 0,
+        take: 26,
       }),
     );
     expect(res.body.attachments).toHaveLength(2);
+    expect(res.body.pagination).toEqual({ page: 1, limit: 25, hasMore: false });
+  });
+
+  it('uses bounded page metadata and exposes hasMore without a count query', async () => {
+    prismaMock.attachment.findMany.mockResolvedValue([{ id: 3 }, { id: 2 }, { id: 1 }]);
+    const req = {
+      params: { entityType: 'escrow', entityId: '7' },
+      attachmentPagination: { page: 2, limit: 2 },
+    };
+    const res = createResponse();
+
+    await attachmentController.listAttachments(req, res);
+
+    expect(prismaMock.attachment.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({ skip: 2, take: 3 }),
+    );
+    expect(res.body.attachments).toEqual([{ id: 3 }, { id: 2 }]);
+    expect(res.body.pagination).toEqual({ page: 2, limit: 2, hasMore: true });
   });
 
   it('rejects an unknown entityType', async () => {

@@ -14,6 +14,37 @@ import requireUser from '../middleware/requireUser.js';
 
 const router = express.Router();
 
+export const DEFAULT_ATTACHMENT_PAGE_SIZE = 25;
+export const MAX_ATTACHMENT_PAGE_SIZE = 100;
+export const MAX_ATTACHMENT_PAGE = 10_000;
+
+function parseBoundedPageValue(value, fallback, maximum) {
+  if (value === undefined) return fallback;
+  const parsed = Number(value);
+  return Number.isSafeInteger(parsed) && parsed > 0 && parsed <= maximum ? parsed : null;
+}
+
+/**
+ * Bound attachment listing work before it reaches Prisma.  This avoids an
+ * unbounded response or an arbitrarily large `skip` value being used against
+ * the object metadata table.
+ */
+export function attachmentListPagination(req, res, next) {
+  const page = parseBoundedPageValue(req.query?.page, 1, MAX_ATTACHMENT_PAGE);
+  const limit = parseBoundedPageValue(
+    req.query?.limit,
+    DEFAULT_ATTACHMENT_PAGE_SIZE,
+    MAX_ATTACHMENT_PAGE_SIZE,
+  );
+  if (page === null || limit === null) {
+    return res.status(400).json({
+      error: `page must be 1-${MAX_ATTACHMENT_PAGE} and limit must be 1-${MAX_ATTACHMENT_PAGE_SIZE}.`,
+    });
+  }
+  req.attachmentPagination = { page, limit };
+  return next();
+}
+
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: MAX_ATTACHMENT_SIZE_BYTES },
@@ -64,9 +95,14 @@ router.delete('/attachments/:id', requireUser, attachmentController.deleteAttach
 
 /**
  * @route  GET /api/:entityType/:entityId/attachments
- * @desc   List all active attachments for a given entity
+ * @desc   List active attachments for a given entity with bounded pagination
  * @param  entityType - escrow | milestone | dispute | note
+ * @query  page (1-10000, default 1), limit (1-100, default 25)
  */
-router.get('/:entityType/:entityId/attachments', attachmentController.listAttachments);
+router.get(
+  '/:entityType/:entityId/attachments',
+  attachmentListPagination,
+  attachmentController.listAttachments,
+);
 
 export default router;
