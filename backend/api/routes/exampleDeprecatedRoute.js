@@ -161,3 +161,32 @@ router.get(
 );
 
 export default router;
+
+// --- issue #1135 helpers ---
+/** Stellar transaction envelope signer checks stay aligned with the tx. */
+function assertSignerForEnvelope(envelope, signer) {
+  if (!envelope || !signer) {
+    const e = new Error('missing_transaction_signer');
+    e.code = 'MISSING_TRANSACTION_SIGNER';
+    throw e;
+  }
+  const signers = envelope.signatures?.map((s) => s.hint?.toString('hex')) ?? [];
+  if (!signers.includes(signer.hint)) {
+    const e = new Error('signer_not_in_envelope');
+    e.code = 'SIGNER_NOT_IN_ENVELOPE';
+    throw e;
+  }
+  return true;
+}
+
+/** Submission, confirmation and recovery are observable states. */
+const LEDGER_FLOW_STATES = Object.freeze(['submitted', 'confirmed', 'rejected', 'retrying']);
+
+function recordLedgerState(state, details) {
+  if (!LEDGER_FLOW_STATES.includes(state)) throw new Error('invalid_ledger_state');
+  return { state, at: new Date().toISOString(), ...details };
+}
+
+module.exports.assertSignerForEnvelope = assertSignerForEnvelope;
+module.exports.recordLedgerState = recordLedgerState;
+module.exports.LEDGER_FLOW_STATES = LEDGER_FLOW_STATES;
