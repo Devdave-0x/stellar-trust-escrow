@@ -103,9 +103,34 @@
  * /api/payments/{address}:
  *   get:
  *     tags: [Payments]
- *     summary: List all payments for a Stellar address
+ *     summary: List payments for a Stellar address (paginated)
+ *     description: >-
+ *       Returns a page of payments for the given Stellar address. Results are
+ *       paginated with `limit` and `offset`. `limit` is capped at 100; requests
+ *       with a `limit` above the maximum, a non-positive `limit`, or a negative
+ *       `offset` are rejected with 400 rather than silently truncated or
+ *       clamped, so no records are silently dropped.
  *     parameters:
  *       - $ref: '#/components/parameters/StellarAddress'
+ *       - name: limit
+ *         in: query
+ *         required: false
+ *         description: Maximum number of payments to return. Must be between 1 and 100 (inclusive). Defaults to 20.
+ *         schema:
+ *           type: integer
+ *           minimum: 1
+ *           maximum: 100
+ *           default: 20
+ *         example: 20
+ *       - name: offset
+ *         in: query
+ *         required: false
+ *         description: Number of payments to skip before returning results. Must be 0 or greater. Defaults to 0.
+ *         schema:
+ *           type: integer
+ *           minimum: 0
+ *           default: 0
+ *         example: 0
  *     responses:
  *       200:
  *         description: List of payments
@@ -125,6 +150,19 @@
  *                   createdAt:
  *                     type: string
  *                     format: date-time
+ *       400:
+ *         description: Invalid pagination input (e.g. limit above maximum, limit below 1, or negative offset)
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
+ *             examples:
+ *               limitTooLarge:
+ *                 value: { error: "limit must be between 1 and 100" }
+ *               negativeOffset:
+ *                 value: { error: "offset must be 0 or greater" }
+ *       429:
+ *         $ref: '#/components/responses/TooManyRequests'
  *       500:
  *         $ref: '#/components/responses/InternalError'
  *
