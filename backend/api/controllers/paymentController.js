@@ -4,10 +4,36 @@ import paymentService from '../../services/paymentService.js';
 import kycService from '../../services/kycService.js';
 import { submitTransaction } from '../../services/stellarService.js';
 import { getAuthenticatedWalletAddress } from '../middleware/authorization.js';
+import { sendError } from '../../lib/respond.js';
 
+/**
+ * Cache of submitted Stellar transactions keyed by the SHA-256 hash of the
+ * signed XDR envelope.
+ *
+ * Cache invalidation rules (transaction confirmation path):
+ *  - An entry is written only after `submitTransaction` returns, so a failed
+ *    submission never poisons the cache and a retry of the same signed XDR is
+ *    re-submitted to the ledger.
+ *  - Entries in a non-terminal state (`pending`) are overwritten as soon as a
+ *    later submission of the same signed XDR resolves to a terminal state
+ *    (`confirmed` / `failed`), so stale pending entries are never served after
+ *    confirmation.
+ *  - Terminal entries (`confirmed` / `failed`) are immutable; replays return the
+ *    cached payload with `replayed: true` instead of re-submitting.
+ *  - `getTransactionLifecycle` reads the same map, so it always reflects the
+ *    latest confirmation state for a given `txHash` or `signedHash`.
+ */
 const submissionsBySignedHash = new Map();
 
 const STELLAR_ADDRESS_RE = /^G[A-Z2-7]{55}$/;
+
+const TERMINAL_LIFECYCLES = new Set(['confirmed', 'failed']);
+
+function lifecycleForStatus(status) {
+  if (status === 'SUCCESS') return 'confirmed';
+  if (status === 'FAILED') return 'failed';
+  return 'pending';
+}
 
 function requireOwnedWallet(req, res) {
   const walletAddress = getAuthenticatedWalletAddress(req);
@@ -131,29 +157,33 @@ const submitSignedTransaction = async (req, res) => {
 
     const { signedXdr } = req.body ?? {};
     if (!signedXdr || typeof signedXdr !== 'string') {
-      return res.status(400).json({ error: 'signedXdr is required' });
+      return sendError(res, 400, 'signedXdr is required');
     }
 
     const signedHash = crypto.createHash('sha256').update(signedXdr).digest('hex');
     const cached = submissionsBySignedHash.get(signedHash);
-    if (cached) {
+    // Only terminal entries short-circuit submission. A cached `pending` entry
+    // is stale and must be re-submitted so confirmation/recovery can progress.
+    if (cached && TERMINAL_LIFECYCLES.has(cached.lifecycle)) {
       return res.json({ ...cached, replayed: true });
     }
 
     const result = await submitTransaction(signedXdr);
+    const lifecycle = lifecycleForStatus(result.status);
     const payload = {
       txHash: result.hash,
       status: result.status,
-      lifecycle:
-        result.status === 'SUCCESS' ? 'confirmed' : result.status === 'FAILED' ? 'failed' : 'pending',
+      lifecycle,
       finalLedger: result.ledger ?? null,
       signedHash,
     };
+    // Invalidate/update the cache entry on every resolved submission so a
+    // previously pending entry is replaced by the confirmed/failed state.
     submissionsBySignedHash.set(signedHash, payload);
     res.json(payload);
   } catch (err) {
     logControllerError('payment.submitSignedTransaction', err, req);
-    res.status(500).json({ error: err.message });
+    sendError(res, 500, err.message);
   }
 };
 
@@ -167,12 +197,12 @@ const getTransactionLifecycle = async (req, res) => {
       (entry) => entry.txHash === req.params.txHash || entry.signedHash === req.params.txHash,
     );
     if (!record) {
-      return res.status(404).json({ error: 'Transaction not found' });
+      return sendError(res, 404, 'Transaction not found');
     }
     res.json(record);
   } catch (err) {
     logControllerError('payment.getTransactionLifecycle', err, req);
-    res.status(500).json({ error: err.message });
+    sendError(res, 500, err.message);
   }
 };
 
