@@ -54,6 +54,118 @@ function extractRoutesFromExpressApp(app) {
   return routes;
 }
 
+function getOperation(openapi, pathStr, method) {
+  const pathItem = openapi.paths && openapi.paths[pathStr];
+  if (!pathItem) return null;
+  return pathItem[method.toLowerCase()] || null;
+}
+
+function getResponseCodes(operation) {
+  if (!operation || !operation.responses) return [];
+  return Object.keys(operation.responses);
+}
+
+function hasHeader(operation, headerName) {
+  if (!operation) return false;
+  const lower = headerName.toLowerCase();
+  const params = [
+    ...(operation.parameters || []),
+    ...((openapiParameters) => openapiParameters)([]),
+  ];
+  const allParams = params.concat(
+    (operation.parameters || []).filter((p) => p && p.in === 'header')
+  );
+  return allParams.some(
+    (p) => p && p.in === 'header' && String(p.name || '').toLowerCase() === lower
+  );
+}
+
+function hasQueryParam(operation, paramName) {
+  if (!operation || !Array.isArray(operation.parameters)) return false;
+  const lower = paramName.toLowerCase();
+  return operation.parameters.some(
+    (p) => p && p.in === 'query' && String(p.name || '').toLowerCase() === lower
+  );
+}
+
+function operationMentions(operation, needle) {
+  if (!operation) return false;
+  const haystack = JSON.stringify(operation).toLowerCase();
+  return haystack.includes(needle.toLowerCase());
+}
+
+function validateContractDetails(openapi) {
+  const errors = [];
+
+  const requireResponses = (pathStr, method, codes) => {
+    const op = getOperation(openapi, pathStr, method);
+    if (!op) {
+      errors.push(`${method.toUpperCase()} ${pathStr}: operation is missing from spec`);
+      return;
+    }
+    const present = getResponseCodes(op);
+    for (const code of codes) {
+      if (!present.includes(String(code))) {
+        errors.push(
+          `${method.toUpperCase()} ${pathStr}: missing documented response ${code}`
+        );
+      }
+    }
+  };
+
+  // #1072 Notifications refund recovery path: idempotency key header + responses
+  const refundPath = '/api/notifications/refund-recovery';
+  const refundOp = getOperation(openapi, refundPath, 'post');
+  if (!refundOp) {
+    errors.push(`POST ${refundPath}: refund recovery operation is missing from spec`);
+  } else {
+    if (!hasHeader(refundOp, 'Idempotency-Key')) {
+      errors.push(
+        `POST ${refundPath}: missing Idempotency-Key header parameter documentation`
+      );
+    }
+  }
+  requireResponses(refundPath, 'post', ['200', '201', '409', '422', '503']);
+
+  // #1077 / #1078 Search paths: timeout/retry params, 408/429/503, cache invalidation notes
+  const searchPaths = ['/api/search', '/api/search/suggestions'];
+  for (const searchPath of searchPaths) {
+    const op = getOperation(openapi, searchPath, 'get');
+    if (!op) {
+      errors.push(`GET ${searchPath}: operation is missing from spec`);
+      continue;
+    }
+    if (!hasQueryParam(op, 'timeout')) {
+      errors.push(`GET ${searchPath}: missing timeout query parameter documentation`);
+    }
+    if (!hasQueryParam(op, 'retry')) {
+      errors.push(`GET ${searchPath}: missing retry query parameter documentation`);
+    }
+    if (!operationMentions(op, 'cache invalidation')) {
+      errors.push(`GET ${searchPath}: missing cache invalidation documentation note`);
+    }
+  }
+  requireResponses('/api/search', 'get', ['408', '429', '503']);
+  requireResponses('/api/search/suggestions', 'get', ['408', '429', '503']);
+
+  // #1079 Users paths: cache invalidation notes + 503 response
+  const usersPaths = ['/api/users', '/api/users/{id}'];
+  for (const usersPath of usersPaths) {
+    const op = getOperation(openapi, usersPath, 'get');
+    if (!op) {
+      errors.push(`GET ${usersPath}: operation is missing from spec`);
+      continue;
+    }
+    if (!operationMentions(op, 'cache invalidation')) {
+      errors.push(`GET ${usersPath}: missing cache invalidation documentation note`);
+    }
+  }
+  requireResponses('/api/users', 'get', ['503']);
+  requireResponses('/api/users/{id}', 'get', ['503']);
+
+  return errors;
+}
+
 async function main() {
   try {
     console.log('Extracting Express routes...');
@@ -95,6 +207,14 @@ async function main() {
       hasErrors = true;
       console.log('\n❌ Ghost endpoints (in spec but not in code):');
       ghost.forEach((r) => console.log(`  ${r.method} ${r.path}`));
+    }
+
+    const contractErrors = validateContractDetails(openapi);
+
+    if (contractErrors.length > 0) {
+      hasErrors = true;
+      console.log('\n❌ Missing contract documentation details:');
+      contractErrors.forEach((msg) => console.log(`  ${msg}`));
     }
 
     if (!hasErrors) {
