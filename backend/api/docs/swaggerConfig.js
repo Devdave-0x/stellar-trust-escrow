@@ -6,8 +6,70 @@
  *  2. JSDoc @openapi annotations in the route files (apis glob).
  */
 
+import { createRequire } from 'module';
+
+const require = createRequire(import.meta.url);
+const { errorEnvelope } = require('../utils/errorEnvelope');
+
+/**
+ * Build the standard error envelope for Swagger configuration failures.
+ * Falls back to a minimal envelope if the shared helper is unavailable so
+ * configuration errors are never silently swallowed.
+ */
+export function buildSwaggerErrorEnvelope(message, code = 'SWAGGER_CONFIG_ERROR', details) {
+  try {
+    if (typeof errorEnvelope === 'function') {
+      return errorEnvelope(message, code, details);
+    }
+  } catch (_) {
+    // fall through to the minimal envelope below
+  }
+  const envelope = { error: message || 'Swagger configuration error', code };
+  if (details !== undefined) envelope.details = details;
+  return envelope;
+}
+
+/**
+ * Observability hooks for the Stellar ledger lifecycle (submission,
+ * confirmation, rejection, retry). Each hook logs a structured record and
+ * never throws, so ledger observability cannot break request handling.
+ */
+export const ledgerObservability = {
+  log(event, payload = {}) {
+    const record = {
+      component: 'stellar-ledger',
+      event,
+      timestamp: new Date().toISOString(),
+      ...payload,
+    };
+    try {
+      if (event === 'rejection' || event === 'retry') {
+        console.warn('[stellar-ledger]', JSON.stringify(record));
+      } else {
+        console.info('[stellar-ledger]', JSON.stringify(record));
+      }
+    } catch (_) {
+      // logging must never throw
+    }
+    return record;
+  },
+  submission(payload) {
+    return this.log('submission', payload);
+  },
+  confirmation(payload) {
+    return this.log('confirmation', payload);
+  },
+  rejection(payload) {
+    return this.log('rejection', payload);
+  },
+  retry(payload) {
+    return this.log('retry', payload);
+  },
+};
+
 const swaggerDefinition = {
   openapi: '3.0.3',
+=======
   info: {
     title: 'Stellar Trust Escrow API',
     version: '1.0.0',
@@ -280,5 +342,28 @@ export const swaggerOptions = {
   definition: swaggerDefinition,
   apis: ['./api/routes/*.js', './api/docs/paths/*.js'],
 };
+
+/**
+ * Validate the Swagger configuration and return the standard error envelope
+ * when it is invalid. Returns `null` when the configuration is valid.
+ */
+export function validateSwaggerConfig(config = swaggerDefinition) {
+  if (!config || typeof config !== 'object') {
+    return buildSwaggerErrorEnvelope('Invalid Swagger configuration', 'SWAGGER_CONFIG_INVALID');
+  }
+  if (!config.openapi || typeof config.openapi !== 'string') {
+    return buildSwaggerErrorEnvelope(
+      'Swagger configuration is missing a valid openapi version',
+      'SWAGGER_CONFIG_INVALID',
+    );
+  }
+  if (!config.info || typeof config.info !== 'object' || !config.info.title) {
+    return buildSwaggerErrorEnvelope(
+      'Swagger configuration is missing required info.title',
+      'SWAGGER_CONFIG_INVALID',
+    );
+  }
+  return null;
+}
 
 export default swaggerDefinition;

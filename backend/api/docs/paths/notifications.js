@@ -54,6 +54,26 @@
  *           application/json:
  *             schema:
  *               type: object
+ *               properties:
+ *                 queued:
+ *                   type: boolean
+ *                 ledger:
+ *                   type: object
+ *                   description: |
+ *                     Stellar ledger lifecycle for the escrow transaction backing
+ *                     this notification. Signer checks are aligned with the
+ *                     transaction envelope; rejected transactions are surfaced
+ *                     for retry rather than silently dropped.
+ *                   properties:
+ *                     status:
+ *                       type: string
+ *                       enum: [submitted, confirmed, rejected, retry_pending]
+ *                     txHash:
+ *                       type: string
+ *                       nullable: true
+ *                     attempts:
+ *                       type: integer
+ *                       minimum: 0
  *       400:
  *         description: Missing required fields or unsupported event type
  *         content:
@@ -180,6 +200,34 @@
  *   get:
  *     tags: [Notifications]
  *     summary: Get a snapshot of the email queue
+ *     description: |
+ *       Returns a paginated snapshot of the email notification queue.
+ *       Pagination is bounded: `page` starts at 1 and `limit` is capped at 100
+ *       to prevent unbounded scans of the queue.
+ *
+ *       Observability: each queued notification carries the Stellar ledger
+ *       lifecycle state of the escrow transaction it was derived from
+ *       (`submitted`, `confirmed`, `rejected`, `retry_pending`). Signer checks
+ *       are aligned with the Stellar transaction envelope, so a notification is
+ *       only dispatched once the envelope's signer set has been validated.
+ *     parameters:
+ *       - name: page
+ *         in: query
+ *         required: false
+ *         description: 1-based page number. Values below 1 are rejected with 400.
+ *         schema:
+ *           type: integer
+ *           minimum: 1
+ *           default: 1
+ *       - name: limit
+ *         in: query
+ *         required: false
+ *         description: Maximum number of queue entries per page. Values above 100 are rejected with 400.
+ *         schema:
+ *           type: integer
+ *           minimum: 1
+ *           maximum: 100
+ *           default: 20
  *     responses:
  *       200:
  *         description: Queue snapshot
@@ -194,6 +242,48 @@
  *                   type: integer
  *                 failed:
  *                   type: integer
+ *                 page:
+ *                   type: integer
+ *                   minimum: 1
+ *                   default: 1
+ *                 limit:
+ *                   type: integer
+ *                   minimum: 1
+ *                   maximum: 100
+ *                   default: 20
+ *                 total:
+ *                   type: integer
+ *                   description: Total number of queue entries matching the snapshot
+ *                 ledger:
+ *                   type: object
+ *                   description: Stellar ledger observability for the queue snapshot
+ *                   properties:
+ *                     submitted:
+ *                       type: integer
+ *                       description: Notifications whose ledger transaction was submitted
+ *                     confirmed:
+ *                       type: integer
+ *                       description: Notifications whose ledger transaction was confirmed
+ *                     rejected:
+ *                       type: integer
+ *                       description: Notifications whose ledger transaction was rejected
+ *                     retryPending:
+ *                       type: integer
+ *                       description: Notifications awaiting a ledger retry
+ *       400:
+ *         description: Invalid pagination input (page < 1 or limit outside 1..100)
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
  *       500:
  *         $ref: '#/components/responses/InternalError'
+ *
+ * Regression check (pagination bounds and error contract):
+ * - GET /api/notifications/queue?page=0 -> 400 with Error envelope
+ * - GET /api/notifications/queue?limit=0 -> 400 with Error envelope
+ * - GET /api/notifications/queue?limit=101 -> 400 with Error envelope
+ * - GET /api/notifications/queue (no params) -> 200 with page=1, limit=20
+ * - GET /api/notifications/queue?page=2&limit=100 -> 200 with page=2, limit=100
+ * - Dependency failure on the queue store -> 500 with Error envelope (no silent data loss)
  */
