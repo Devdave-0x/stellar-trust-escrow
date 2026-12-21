@@ -47,7 +47,65 @@ All collection endpoints return a standard envelope:
   "hasPreviousPage": false
 }
 \`\`\`
+
+## Escrow Confirmation & Cache Invalidation
+
+Escrow mutations that reach the Stellar ledger (submit, approve, release, dispute, cancel) are
+confirmed against the transaction envelope before any cached state is updated.
+
+Cache invalidation rules:
+
+- **On ledger success** — the escrow detail cache entry (\`escrow:{id}\`), the escrow list cache
+  (\`escrows:*\`), and any milestone status history cache for the escrow are invalidated
+  immediately after confirmation.
+- **On ledger rejection** — no cache entry is invalidated; the previously confirmed state is
+  preserved and the rejection is returned to the caller.
+- **On timeout / unknown outcome** — cache entries are marked stale rather than deleted, and the
+  transaction is reported as \`pending\` so the client can retry confirmation without data loss.
+- **On retry** — invalidation is idempotent; repeated confirmations for the same transaction hash
+  do not produce duplicate side effects.
+
+Signer checks are performed against the signers declared in the Stellar transaction envelope; a
+mismatch is rejected before submission and never mutates cached state.
+
+## Export Request Validation
+
+\`GET /api/users/:address/export\` (and related export endpoints) validate the request before any
+data is read:
+
+- \`address\` must match \`^G[A-Z2-7]{55}$\`; invalid addresses return \`400\` with
+  \`{ "error": "...", "code": "INVALID_ADDRESS" }\`.
+- \`format\` must be one of \`json\`, \`csv\`; unsupported formats return \`400\` with
+  \`code: "INVALID_EXPORT_FORMAT"\`.
+- Optional date range parameters must be valid ISO-8601 timestamps and \`from <= to\`; otherwise
+  \`400\` with \`code: "INVALID_DATE_RANGE"\`.
+
+Failure responses:
+
+| Status | Code | Meaning |
+|---|---|---|
+| 400 | \`INVALID_ADDRESS\` / \`INVALID_EXPORT_FORMAT\` / \`INVALID_DATE_RANGE\` | Request validation failed |
+| 404 | \`USER_NOT_FOUND\` | No exportable data for the address |
+| 503 | \`EXPORT_DEPENDENCY_UNAVAILABLE\` | Downstream dependency (DB / storage) failed; safe to retry |
+| 504 | \`EXPORT_TIMEOUT\` | Export exceeded the configured timeout; safe to retry |
+
+Dependency failures never return a partial or truncated export; the request fails atomically.
+
+## Feature Flag Signer Authorization
+
+Feature-flag write endpoints require an authorized signer:
+
+- The caller's public key must be present in the signers of the Stellar transaction envelope
+  associated with the request; unauthorized signers receive \`403\` with
+  \`code: "SIGNER_NOT_AUTHORIZED"\`.
+- Authorization checks are retried on transient ledger lookup failures (up to 3 attempts with
+  exponential backoff). Exhausted retries return \`503\` with \`code: "SIGNER_LOOKUP_UNAVAILABLE"\`.
+- Each attempt is bounded by a timeout (default 5s). A timeout returns \`504\` with
+  \`code: "SIGNER_LOOKUP_TIMEOUT"\` and is safe to retry.
+- Retries are idempotent: a flag update is applied at most once per request, and a retried
+  request after a timeout reconciles against the ledger before writing.
 `,
+=======
     contact: {
       name: 'Stellar Trust Escrow',
       url: 'https://github.com/Stellar-Trust-Escrow/stellar-trust-escrow',
@@ -265,6 +323,38 @@ All collection endpoints return a standard envelope:
               error: 'Too many API requests, please slow down and try again in a minute.',
               code: 'RATE_LIMIT_EXCEEDED',
             },
+          },
+        },
+      },
+      BadRequest: {
+        description: 'Request validation failed (invalid address, format, or date range)',
+        content: {
+          'application/json': {
+            schema: { $ref: '#/components/schemas/Error' },
+            example: { error: 'Invalid Stellar address', code: 'INVALID_ADDRESS' },
+          },
+        },
+      },
+      ServiceUnavailable: {
+        description:
+          'A downstream dependency (ledger, database, or storage) is unavailable; the request is safe to retry',
+        content: {
+          'application/json': {
+            schema: { $ref: '#/components/schemas/Error' },
+            example: {
+              error: 'Export dependency unavailable',
+              code: 'EXPORT_DEPENDENCY_UNAVAILABLE',
+            },
+          },
+        },
+      },
+      GatewayTimeout: {
+        description:
+          'The ledger or dependency lookup exceeded its timeout; the request is safe to retry',
+        content: {
+          'application/json': {
+            schema: { $ref: '#/components/schemas/Error' },
+            example: { error: 'Signer lookup timed out', code: 'SIGNER_LOOKUP_TIMEOUT' },
           },
         },
       },
